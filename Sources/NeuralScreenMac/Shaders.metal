@@ -175,14 +175,16 @@ kernel void reprojectResidual(texture2d<float, access::sample> residual [[textur
     // blend of their sharp residuals would show a double edge; keep only the soft
     // one. Only where the costs discriminate at all (some candidate clearly
     // fails): in flat areas every vector fits and the detail is kept.
-    float worstCost = costs[0];
-    for (int k = 1; k < 9; k++) worstCost = max(worstCost, costs[k]);
     float ambiguous = 0.0f;
-    for (int k = 0; k < 9; k++) {
-        float apart = length((vectors[k] - vectors[best]) * float2(1920.0f, 1080.0f));
-        ambiguous = max(ambiguous, smoothstep(0.5f, 0.9f, weights[k]) * smoothstep(6.0f, 12.0f, apart));
+    if (parameters.ambiguity > 0.5f || parameters.dumpMask > 0.5f) {
+        float worstCost = costs[0];
+        for (int k = 1; k < 9; k++) worstCost = max(worstCost, costs[k]);
+        for (int k = 0; k < 9; k++) {
+            float apart = length((vectors[k] - vectors[best]) * float2(1920.0f, 1080.0f));
+            ambiguous = max(ambiguous, smoothstep(0.5f, 0.9f, weights[k]) * smoothstep(6.0f, 12.0f, apart));
+        }
+        ambiguous *= smoothstep(0.01f, 0.03f, worstCost - bestCost);
     }
-    ambiguous *= smoothstep(0.01f, 0.03f, worstCost - bestCost);
     if (parameters.ambiguity > 0.5f) match *= 1.0f - ambiguous;
     float scene = smoothstep(0.10f, 0.35f, map.sample(mipSampler, float2(0.5f), level(16.0f)).w);
     float3 delta = mix(soft * scene, sharp, confidence * match);
