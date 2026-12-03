@@ -268,7 +268,10 @@ actor VideoProcessor {
                     bounds: CGRect(x: 0, y: 0, width: info.size.width, height: info.size.height), colorSpace: colour)
                 return target
             }
-            let result = try await engine.process(CapturedFrame(pixels: pixels, capturedAt: time.seconds), settings: settings)
+            // Export renders every frame through the network; Smooth Motion is a live-display mode.
+            // It also keeps the reference kernels, so exports stay bit-identical across Macs.
+            var exact = settings; exact.smoothMotion = false; exact.matrixUnits = false
+            let result = try await engine.process(CapturedFrame(pixels: pixels, capturedAt: time.seconds), settings: exact)
             try await sink.append(result, at: time)
             previous = time; count += 1
             let now = ProcessInfo.processInfo.systemUptime

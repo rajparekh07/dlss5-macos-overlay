@@ -1,3 +1,4 @@
+// Modified for the macOS overlay to accept motion a host has already tracked.
 import CoreVideo
 import Foundation
 import MLX
@@ -56,6 +57,83 @@ public final class MLXVideoMotion: @unchecked Sendable {
       ((reliableFraction < 0.5 && warpedLumaError > sceneCutThreshold) ||
        (reliableFraction < 0.15 && warpedLumaError > 0.12))
   }
+
+  /// Motion the host has already tracked between the two frames, for example by
+  /// accumulating frame-to-frame flow while the previous frame was being rendered.
+  /// `field` is RGBA16F at any extent: xy holds current-to-previous UV offsets and
+  /// z the host's confidence in them (0...1), which stands in for the
+  /// forward/backward check. Photometric gating, erosion and scene-cut detection
+  /// are the same as for estimator output.
+  public init(current: MLXVideoFrame, previous: MLXVideoFrame, field: MLXPixelBuffer,
+              sceneCutThreshold: Float = 0.3) throws {
+    guard current.width == previous.width, current.height == previous.height,
+      sceneCutThreshold.isFinite, sceneCutThreshold >= 0,
+      CVPixelBufferGetPixelFormatType(field.buffer) == kCVPixelFormatType_64RGBAHalf else {
+      throw MLXMediaError("Tracked motion needs equal frame extents and an RGBA16F field")
+    }
+    let storage = try MLXVideoFrame.storage(field.buffer, dtype: .float16)
+    let count = current.width * current.height
+    let fieldParams = MLXArray([UInt32(field.width), UInt32(field.height),
+      UInt32(CVPixelBufferGetBytesPerRow(field.buffer) / DType.float16.size), UInt32(current.width),
+      UInt32(current.height), 0, 0, 0])
+    let imported = Self.importField([storage, fieldParams], grid: (count, 1, 1), threadGroup: (256, 1, 1),
+      outputShapes: [[1, current.height, current.width, 2], [1, current.height, current.width, 1]],
+      outputDTypes: [.float32, .float32])
+    let rawVectors = imported[0]
+    vectors = which(isFinite(rawVectors), rawVectors, MLXArray(Float(0)))
+    let params = MLXArray([UInt32(current.width), UInt32(current.height), 0, 0, 0, 0, 0, 0])
+    let quality = Self.assessTracked([current.array, previous.array, rawVectors, imported[1], params],
+      grid: (count, 1, 1), threadGroup: (256, 1, 1),
+      outputShapes: [[1, current.height, current.width, 1], [1, current.height, current.width, 1]],
+      outputDTypes: [.float32, .float32])
+    confidence = Self.erode([quality[0], params], grid: (count, 1, 1), threadGroup: (256, 1, 1),
+      outputShapes: [quality[0].shape], outputDTypes: [.float32])[0]
+    let statistics = stacked([(confidence .> 0.5).asType(.float32).mean(), quality[1].mean()])
+    eval(vectors, confidence, statistics)
+    let values = statistics.asArray(Float.self)
+    reliableFraction = values[0]
+    warpedLumaError = values[1]
+    reset = sceneCutThreshold > 0 &&
+      ((reliableFraction < 0.5 && warpedLumaError > sceneCutThreshold) ||
+       (reliableFraction < 0.15 && warpedLumaError > 0.12))
+  }
+
+  private static let importField = MLXFast.metalKernel(
+    name: "mlxdlss_tracked_motion_import", inputNames: ["field", "params"], outputNames: ["vectors", "trust"],
+    source: #"""
+      uint i = thread_position_in_grid.x, width = params[3], height = params[4];
+      if (i >= width * height) return;
+      uint x = i % width, y = i / width;
+      float fx = clamp((float(x) + 0.5f) * float(params[0]) / float(width) - 0.5f, 0.0f, float(params[0] - 1));
+      float fy = clamp((float(y) + 0.5f) * float(params[1]) / float(height) - 0.5f, 0.0f, float(params[1] - 1));
+      uint x0 = uint(fx), y0 = uint(fy), x1 = min(x0 + 1, params[0] - 1), y1 = min(y0 + 1, params[1] - 1);
+      float value[3];
+      for (uint c = 0; c < 3; ++c) {
+        float top = mix(float(field[y0 * params[2] + x0 * 4 + c]), float(field[y0 * params[2] + x1 * 4 + c]), fx - float(x0));
+        float bottom = mix(float(field[y1 * params[2] + x0 * 4 + c]), float(field[y1 * params[2] + x1 * 4 + c]), fx - float(x0));
+        value[c] = mix(top, bottom, fy - float(y0));
+      }
+      vectors[i * 2] = value[0]; vectors[i * 2 + 1] = value[1];
+      trust[i] = value[2];
+      """#)
+
+  private static let assessTracked = MLXFast.metalKernel(
+    name: "mlxdlss_tracked_motion_quality", inputNames: ["current", "previous", "backward", "trust", "params"],
+    outputNames: ["confidence", "error"], source: #"""
+      uint i = thread_position_in_grid.x, width = params[0], height = params[1];
+      if (i >= width * height) return;
+      float2 pixels = float2(backward[i * 2] * float(width), backward[i * 2 + 1] * float(height));
+      float2 position = float2(i % width, i / width) + pixels;
+      if (!all(isfinite(position))) { confidence[i] = 0.0f; error[i] = 1.0f; return; }
+      bool inside = position.x >= 0 && position.x <= width - 1 && position.y >= 0 && position.y <= height - 1;
+      float3 warped;
+      for (uint c = 0; c < 3; ++c) warped[c] = read_image(previous, position.x, position.y, c, 3, width, height);
+      float3 rgb = float3(current[i * 3], current[i * 3 + 1], current[i * 3 + 2]);
+      float difference = dot(abs(rgb - warped), float3(1.0f / 3.0f));
+      float photo = clamp((0.12f - difference) / 0.09f, 0.0f, 1.0f);
+      confidence[i] = inside && trust[i] >= 0.5f ? photo : 0.0f;
+      error[i] = abs(dot(rgb - warped, float3(0.2126f, 0.7152f, 0.0722f)));
+      """#, header: sampleHeader)
 
   static func resize(_ input: MLXArray, width: Int, height: Int, nearest: Bool) -> MLXArray {
     if input.dim(2) == width && input.dim(1) == height { return input }

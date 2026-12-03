@@ -70,6 +70,22 @@ local files; the Upload Video tab does not send clips to a server.
 or exported image keeps the source resolution. **Before / After** shows the
 original on the left; set it to 0.00 for the full processed image.
 
+**Smooth Motion** (Realtime, off by default) displays every captured frame at
+once instead of only the frames the network has finished. The network keeps
+refreshing at the chosen Processing Size; between refreshes its result is
+carried along the scene motion with optical flow. Where motion cannot be
+trusted, such as newly revealed areas, only the tone of the result is kept
+until the next refresh. A capture that repeats the previous picture, as every
+second one does when a 30 FPS game is captured at 60 FPS, costs no motion
+estimate and is not redrawn. The header shows the display rate and the network
+refresh rate separately. Video export always runs the network on every frame.
+
+**Matrix Units** (shown on Macs whose GPU has them, M5 and later; on by default)
+runs the network's window blocks on Metal 4 tensor operations. It is markedly
+faster. Each matrix product is rounded once, where the reference kernels
+accumulate in half-precision steps, so the output differs by rounding only.
+Video export always uses the reference kernels.
+
 ## Checks
 
 Build and test the source without model weights or screen permissions:
@@ -107,7 +123,7 @@ Real inference and capture diagnostics require the local model and hardware.
 
 New application code is [MIT licensed](LICENSE). The original NeuralScreen
 license is retained in [Resources](Resources/NeuralScreen-LICENSE.txt).
-[MLX-DLSS](https://github.com/iamwavecut/MLX-DLSS) is vendored unmodified under
+[MLX-DLSS](https://github.com/iamwavecut/MLX-DLSS) is vendored under
 Apache-2.0; MLX Swift and other dependency notices are preserved separately.
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

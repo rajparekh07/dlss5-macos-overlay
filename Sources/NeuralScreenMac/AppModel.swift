@@ -36,6 +36,7 @@ final class AppModel: ObservableObject {
     @Published var fps = 0.0
     @Published var dropped = 0
     @Published var latency = 0.0
+    @Published var smooth: SmoothStatistics?
     private let capture = ScreenCapture()
     private let recorder = Recording()
     private let overlay = DesktopOverlay()
@@ -121,7 +122,7 @@ final class AppModel: ObservableObject {
                 } }, onAudio: { sample in recorder.appendAudio(sample) })
             activeSource = source; activeBounds = source.frame; sourceVisible = true
             running = true; status = "Capture started. Compiling Metal kernels for the first neural frame…"
-            lastPublish = ProcessInfo.processInfo.systemUptime; count = 0; fps = 0; frame = nil
+            lastPublish = ProcessInfo.processInfo.systemUptime; count = 0; fps = 0; frame = nil; smooth = nil
             processingTask = Task { [weak self, engine] in
                 for await captured in receiver.frames.stream {
                     guard !Task.isCancelled, let self, self.generation == token else { break }
@@ -143,12 +144,17 @@ final class AppModel: ObservableObject {
     }
 
     private func publish(_ result: RenderedFrame, receiver: CaptureReceiver) {
+        // A repeated capture changes nothing on screen: skip the redraws and the recorder.
+        if result.smooth?.repeated == true { dropped = receiver.frames.dropped; return }
         frame = result; dropped = receiver.frames.dropped
         let now = ProcessInfo.processInfo.systemUptime
         latency = max(0, (now - result.capturedAt) * 1000)
         count += 1
         if now - lastPublish > 1 { fps = Double(count) / (now - lastPublish); count = 0; lastPublish = now }
-        status = result.neural ? "Metal · \(result.processingSize.width)×\(result.processingSize.height) → original resolution" : "Neural processing off · original image"
+        smooth = result.smooth
+        status = !result.neural ? "Neural processing off · original image"
+            : result.smooth == nil ? "Metal · \(result.processingSize.width)×\(result.processingSize.height) → original resolution"
+            : "Metal · \(result.processingSize.width)×\(result.processingSize.height) → original resolution · Smooth Motion carries each neural frame along the motion until the next one is ready"
         if overlayEnabled && sourceVisible { overlay.update(frame: result, bounds: activeBounds) }
         if recording { recorder.append(result) }
     }
@@ -194,6 +200,7 @@ final class AppModel: ObservableObject {
         overlay.hide(); overlayEnabled = false
         await capture.stop()
         await processing?.value
+        await engine.finish()
         if recording { await stopRecording() }
         status = "Stopped."
     }

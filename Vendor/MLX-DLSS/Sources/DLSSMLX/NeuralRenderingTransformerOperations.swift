@@ -1,3 +1,4 @@
+// Modified for the macOS overlay: the branched feed-forward projects with one block-diagonal GEMM.
 import Foundation
 import MLX
 
@@ -197,6 +198,9 @@ struct NeuralRenderingWindowBlock {
   /// Single-kernel path (32 channels, one head) with the publication folded in.
   private let fusedBody: ((MLXArray, Bool) -> MLXArray)?
   private let publishesOutput: Bool
+  /// The weights of a single-head 32-channel block, for the matrix-unit kernels
+  /// that take over the passes around the first and last block.
+  let matrixWeights: NeuralRenderingMatrixWindowBlock.Weights?
 
   init(
     weights: ValidatedWeights,
@@ -237,6 +241,7 @@ struct NeuralRenderingWindowBlock {
     )
     let operation: (MLXArray, Bool?) -> MLXArray
     var fusedWindow: ((MLXArray, Bool) -> MLXArray)?
+    var matrixWeights: NeuralRenderingMatrixWindowBlock.Weights?
     if channels >= 64 {
       let expansionWeight = try Self.require(
         weights, name: "\(prefix).ffn_expand_weight",
@@ -305,8 +310,17 @@ struct NeuralRenderingWindowBlock {
       if compileBlock, channels == NeuralRenderingFusedWindowBlock.channels,
         hiddenChannels == NeuralRenderingFusedWindowBlock.hiddenChannels, headCount == 1
       {
+        let weights = NeuralRenderingMatrixWindowBlock.Weights(
+          expansion: expansionWeight, feedForwardProjection: feedForwardProjectionWeight,
+          feedForwardCosine: feedForwardCosine, qkv: qkvWeight, attentionScale: attentionScale,
+          attentionBias: attentionBias, attentionProjection: attentionProjectionWeight,
+          attentionCosine: attentionCosine, windowOrigin: windowOrigin)
+        matrixWeights = weights
         fusedWindow = { input, publish in
-          NeuralRenderingFusedWindowBlock.apply(
+          if NeuralRenderingMatrixWindowBlock.isEnabled, NeuralRenderingMatrixWindowBlock.isSupported {
+            return NeuralRenderingMatrixWindowBlock.apply(input, weights: weights, publish: publish)
+          }
+          return NeuralRenderingFusedWindowBlock.apply(
             input,
             expansionWeight: expansionWeight,
             feedForwardProjectionWeight: feedForwardProjectionWeight,
@@ -325,6 +339,7 @@ struct NeuralRenderingWindowBlock {
     // MLX compile currently changes custom vendor-kernel semantics.
     self.body = operation
     self.fusedBody = fusedWindow
+    self.matrixWeights = matrixWeights
     self.fusesOutputResidual =
       compileBlock && channels >= 64 && NeuralRenderingTransformerOperations.fusedOutputResidualEnabled
     // Block 0 is average-pooled before its single E4M3 publication and block 70
@@ -1108,6 +1123,15 @@ struct NeuralRenderingPostBlock {
   }
 
   func callAsFunction(_ input: MLXArray, skip: MLXArray) -> MLXArray {
+    // Merge, block 70 and the head in one kernel on the GPU's matrix units.
+    if NeuralRenderingMatrixWindowBlock.isEnabled, NeuralRenderingMatrixWindowBlock.isSupported,
+      NeuralRenderingMatrixWindowBlock.fusesEnds, Self.fusedHeadEnabled,
+      NeuralRenderingFusedGlue.canMerge(low: input, skip: skip), skip.shape[3] == 32,
+      let weights = windowBlock.matrixWeights
+    {
+      return NeuralRenderingMatrixWindowBlock.applyPost(
+        low: input, skip: skip, lowScale: sine, skipScale: cosine, head: headWeight, weights: weights)
+    }
     let merged: MLXArray
     if NeuralRenderingFusedGlue.canMerge(low: input, skip: skip) {
       merged = NeuralRenderingFusedGlue.upsampleMerge(
@@ -1242,6 +1266,19 @@ struct NeuralRenderingPreBlock {
   func transform(_ input: MLXArray) -> MLXArray {
     windowBlock(input)
   }
+
+  /// The adapter, block 0, its publication and the published pool of its
+  /// unpublished output in one kernel on the GPU's matrix units; nil when that
+  /// path does not apply to `input`.
+  func publishedAndPooled(_ input: MLXArray) -> (full: MLXArray, pooled: MLXArray)? {
+    guard NeuralRenderingMatrixWindowBlock.isEnabled, NeuralRenderingMatrixWindowBlock.isSupported,
+      NeuralRenderingMatrixWindowBlock.fusesEnds, NeuralRenderingFusedGlue.enabled,
+      input.ndim == 4, input.shape[0] == 1, input.shape[3] == 16, input.dtype == .float16,
+      input.shape[1].isMultiple(of: 2), input.shape[2].isMultiple(of: 2),
+      let weights = windowBlock.matrixWeights, weights.windowOrigin == .zero
+    else { return nil }
+    return NeuralRenderingMatrixWindowBlock.applyStem(features: input, adapter: inputAdapterWeight, weights: weights)
+  }
 }
 
 struct NeuralRenderingEncoderStemOutput {
@@ -1278,6 +1315,12 @@ struct NeuralRenderingEncoderStem {
     // pixel-level grain (four DLL goldens at 256: MAE 0.0118 -> 0.0055,
     // high-pass correlation 0.52 -> 0.94; five native crops: 0.0073-0.0113
     // -> 0.0037-0.0046).
+    if let published = pre.publishedAndPooled(input) {
+      return NeuralRenderingEncoderStemOutput(
+        fullResolutionSkip: published.full,
+        skip: blocks(published.pooled)
+      )
+    }
     let block0Output = pre.transform(pre.project(input))
     if NeuralRenderingFusedGlue.canPool(block0Output) {
       let published = NeuralRenderingFusedGlue.publishAndPool(block0Output, emitFull: true)
@@ -2199,13 +2242,22 @@ enum NeuralRenderingTransformerOperations {
       // Same numerics as the padded per-operation path: the projection GEMM on
       // the image rows, the window core in one kernel, the output GEMM.
       let projected = matmul(input, qkvWeight)
-      let attended = NeuralRenderingFusedWindowAttention.apply(
-        qkv: projected,
-        attentionScale: attentionScale,
-        attentionBias: attentionBias,
-        headCount: headCount,
-        windowOrigin: windowOrigin
-      )
+      let matrixUnits = NeuralRenderingMatrixWindowBlock.isEnabled && NeuralRenderingMatrixWindowBlock.isSupported
+      let attended = matrixUnits
+        ? NeuralRenderingMatrixWindowAttention.apply(
+          qkv: projected,
+          attentionScale: attentionScale,
+          attentionBias: attentionBias,
+          headCount: headCount,
+          windowOrigin: windowOrigin
+        )
+        : NeuralRenderingFusedWindowAttention.apply(
+          qkv: projected,
+          attentionScale: attentionScale,
+          attentionBias: attentionBias,
+          headCount: headCount,
+          windowOrigin: windowOrigin
+        )
       return matmul(attended, projectionWeight)
     }
     let shape = input.shape
@@ -2579,17 +2631,31 @@ enum NeuralRenderingTransformerOperations {
     return dense
   }
 
-  /// Grouped arrangement of the branch projection `[G, 4, 32, 32]` as `[G, 128, 32]`.
+  /// The branch projection `[G, 4, 32, 32]` as one block-diagonal `[G·128, G·32]`
+  /// matrix. Each group's 128 gated values only meet that group's weights, so a
+  /// single dense GEMM over the image rows gives the grouped result without
+  /// regrouping the rows into per-group batches and back (two full copies).
   static func groupedProjectionWeight(_ branchProjectionWeight: MLXArray) -> MLXArray {
-    let grouped = branchProjectionWeight.reshaped([branchProjectionWeight.shape[0], 128, 32])
-    eval(grouped)
-    return grouped
+    let groupCount = branchProjectionWeight.shape[0]
+    let grouped = branchProjectionWeight.reshaped([groupCount, 128, 32])
+    let rows = (0..<groupCount).map { group -> MLXArray in
+      var parts = [MLXArray]()
+      if group > 0 { parts.append(MLXArray.zeros([128, group * 32], dtype: grouped.dtype)) }
+      parts.append(grouped[group])
+      if group < groupCount - 1 {
+        parts.append(MLXArray.zeros([128, (groupCount - group - 1) * 32], dtype: grouped.dtype))
+      }
+      return parts.count == 1 ? parts[0] : concatenated(parts, axis: 1)
+    }
+    let dense = rows.count == 1 ? rows[0] : concatenated(rows, axis: 0)
+    eval(dense)
+    return dense
   }
 
   /// Branched feed-forward as dense GEMMs: expansion `[rows, C] × [C, 4C]`,
-  /// gate + E4M3, grouped projection `[G, rows, 128] × [G, 128, 32]` (the
-  /// branch sum folded into K), E4M3, output projection. Same publication
-  /// points as the tile kernels; the GEMMs accumulate in float.
+  /// gate + E4M3, block-diagonal projection `[rows, 4C] × [4C, C]` (the branch
+  /// sum folded into K), E4M3, output projection. Same publication points as
+  /// the tile kernels; the GEMMs accumulate in float.
   static func denseBranchedFeedForward(
     _ input: MLXArray,
     denseExpansionWeight: MLXArray,
@@ -2597,12 +2663,10 @@ enum NeuralRenderingTransformerOperations {
     outputProjectionWeight: MLXArray
   ) -> MLXArray {
     let channels = input.shape[input.ndim - 1]
-    let groupCount = channels / 32
     let rowCount = input.size / channels
     let flat = input.reshaped([rowCount, channels])
     let gated = quadraticGatePublish(matmul(flat, denseExpansionWeight))
-    let grouped = gated.reshaped([rowCount, groupCount, 128]).transposed(1, 0, 2)
-    let projected = matmul(grouped, groupedProjectionWeight).transposed(1, 0, 2).reshaped([rowCount, channels])
+    let projected = matmul(gated, groupedProjectionWeight)
     return matmul(e4m3RoundTrip(projected), outputProjectionWeight).reshaped(input.shape)
   }
 
@@ -2628,43 +2692,60 @@ enum NeuralRenderingTransformerOperations {
     publishedOutput: Bool? = nil
   ) -> MLXArray {
     precondition(input.ndim == 4)
-    let feedForwardBranch: MLXArray
-    if fusedFeedForward, denseFeedForwardEnabled, let denseExpansionWeight, let groupedProjectionWeight {
-      feedForwardBranch = denseBranchedFeedForward(
+    let feedForwardOutput: MLXArray
+    let channels = input.shape[3]
+    if NeuralRenderingMatrixWindowBlock.isEnabled, NeuralRenderingMatrixWindowBlock.isSupported,
+      fusedFeedForward, fusedAttention, fusedResidualEnabled, denseFeedForwardEnabled,
+      input.dtype == .float16, input.shape[0] == 1, [64, 128, 256].contains(channels),
+      input.shape[1] * input.shape[2] >= 64, let denseExpansionWeight
+    {
+      // Expansion, gate, grouped projection, output projection, residual and
+      // publication in one kernel on the GPU's matrix units.
+      feedForwardOutput = NeuralRenderingMatrixFeedForward.apply(
         input,
         denseExpansionWeight: denseExpansionWeight,
-        groupedProjectionWeight: groupedProjectionWeight,
-        outputProjectionWeight: outputProjectionWeight
-      )
+        groupedProjection: branchProjectionWeight.reshaped([channels / 32, 128, 32]),
+        outputProjectionWeight: outputProjectionWeight,
+        cosine: feedForwardCosine)
     } else {
-      feedForwardBranch =
-      fusedFeedForward
-      ? fusedBranchedFeedForward(
-        input,
-        expansionWeight: expansionWeight,
-        branchProjectionWeight: branchProjectionWeight,
-        outputProjectionWeight: outputProjectionWeight
-      )
-      : branchedFeedForward(
-        input,
-        expansionWeight: expansionWeight,
-        branchProjectionWeight: branchProjectionWeight,
-        outputProjectionWeight: outputProjectionWeight
-      )
-    }
-    // Published as E4M3 before the attention reads it (multi-head kernels only;
-    // the single-head window block keeps its residual in fp16 registers).
-    let feedForwardOutput =
-      fusedAttention && fusedResidualEnabled && input.dtype == .float16 && feedForwardBranch.dtype == .float16
-      ? NeuralRenderingFusedWindowAttention.cosineResidual(
-        skip: input, branch: feedForwardBranch, cosine: feedForwardCosine, publish: true)
-      : e4m3RoundTrip(
-        cosineResidual(
-          skip: input,
-          branch: feedForwardBranch,
-          cosine: feedForwardCosine
+      let feedForwardBranch: MLXArray
+      if fusedFeedForward, denseFeedForwardEnabled, let denseExpansionWeight, let groupedProjectionWeight {
+        feedForwardBranch = denseBranchedFeedForward(
+          input,
+          denseExpansionWeight: denseExpansionWeight,
+          groupedProjectionWeight: groupedProjectionWeight,
+          outputProjectionWeight: outputProjectionWeight
         )
-      )
+      } else {
+        feedForwardBranch =
+        fusedFeedForward
+        ? fusedBranchedFeedForward(
+          input,
+          expansionWeight: expansionWeight,
+          branchProjectionWeight: branchProjectionWeight,
+          outputProjectionWeight: outputProjectionWeight
+        )
+        : branchedFeedForward(
+          input,
+          expansionWeight: expansionWeight,
+          branchProjectionWeight: branchProjectionWeight,
+          outputProjectionWeight: outputProjectionWeight
+        )
+      }
+      // Published as E4M3 before the attention reads it (multi-head kernels only;
+      // the single-head window block keeps its residual in fp16 registers).
+      feedForwardOutput =
+        fusedAttention && fusedResidualEnabled && input.dtype == .float16 && feedForwardBranch.dtype == .float16
+        ? NeuralRenderingFusedWindowAttention.cosineResidual(
+          skip: input, branch: feedForwardBranch, cosine: feedForwardCosine, publish: true)
+        : e4m3RoundTrip(
+          cosineResidual(
+            skip: input,
+            branch: feedForwardBranch,
+            cosine: feedForwardCosine
+          )
+        )
+    }
     let attentionBranch = windowAttention(
       feedForwardOutput,
       qkvWeight: qkvWeight,
