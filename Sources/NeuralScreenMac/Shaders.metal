@@ -83,7 +83,7 @@ kernel void motionMapAdvance(texture2d<float, access::sample> backward [[texture
     nextMap.write(float4(offset, confidence, insideReference ? confidence * photo : 0.0f), p);
 }
 
-struct ReprojectParameters { float split; float softLevel; float fresh; };
+struct ReprojectParameters { float split; float softLevel; float fresh; float ambiguity; float dumpMask; };
 
 static inline float lumaAt(texture2d<float, access::sample> image, float2 uv) {
     return dot(image.sample(imageSampler, uv).rgb, float3(0.299f, 0.587f, 0.114f));
@@ -140,8 +140,7 @@ kernel void reprojectResidual(texture2d<float, access::sample> residual [[textur
                               texture2d<float, access::sample> costsB [[texture(3)]],
                               texture2d<float, access::sample> costsC [[texture(4)]],
                               texture2d<float, access::write> carried [[texture(5)]],
-                              texture2d<float, access::sample> shown [[texture(6)]],
-                              texture2d<float, access::sample> step [[texture(7)]],
+                              texture2d<float, access::write> mask [[texture(6)]],
                               constant ReprojectParameters &parameters [[buffer(0)]],
                               uint2 p [[thread_position_in_grid]]) {
     if (p.x >= carried.get_width() || p.y >= carried.get_height()) return;
@@ -150,9 +149,12 @@ kernel void reprojectResidual(texture2d<float, access::sample> residual [[textur
     float4 a = costsA.sample(imageSampler, uv), b = costsB.sample(imageSampler, uv);
     float costs[9] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, costsC.sample(imageSampler, uv).x};
     float bestCost = costs[0];
-    for (int k = 1; k < 9; k++) bestCost = min(bestCost, costs[k]);
+    int best = 0;
+    for (int k = 1; k < 9; k++) if (costs[k] < bestCost) { bestCost = costs[k]; best = k; }
     float3 sharp = 0.0f, soft = 0.0f;
     float confidence = 0.0f, total = 0.0f;
+    float2 vectors[9];
+    float weights[9];
     for (int k = 0; k < 9; k++) {
         int2 d = int2(k % 3 - 1, k / 3 - 1);
         float4 candidate = map.sample(imageSampler, uv + float2(d) * cell);
@@ -162,20 +164,53 @@ kernel void reprojectResidual(texture2d<float, access::sample> residual [[textur
         soft += weight * residual.sample(mipSampler, referenceUV, level(parameters.softLevel)).rgb;
         confidence += weight * candidate.z;
         total += weight;
+        vectors[k] = candidate.xy; weights[k] = weight;
     }
     sharp /= total; soft /= total; confidence /= total;
     // Fine-scale check: if even the best vector's source doesn't look like this
     // pixel, it's newly revealed or mis-tracked, and the detail would be stale.
     float match = 1.0f - smoothstep(0.025f, 0.07f, bestCost);
+    // Ambiguity: another candidate matches almost as well (weight over ~0.5) but
+    // points clearly elsewhere (over ~6 px at 1080p). Two motions fit here, so the
+    // blend of their sharp residuals would show a double edge; keep only the soft
+    // one. Only where the costs discriminate at all (some candidate clearly
+    // fails): in flat areas every vector fits and the detail is kept.
+    float worstCost = costs[0];
+    for (int k = 1; k < 9; k++) worstCost = max(worstCost, costs[k]);
+    float ambiguous = 0.0f;
+    for (int k = 0; k < 9; k++) {
+        float apart = length((vectors[k] - vectors[best]) * float2(1920.0f, 1080.0f));
+        ambiguous = max(ambiguous, smoothstep(0.5f, 0.9f, weights[k]) * smoothstep(6.0f, 12.0f, apart));
+    }
+    ambiguous *= smoothstep(0.01f, 0.03f, worstCost - bestCost);
+    if (parameters.ambiguity > 0.5f) match *= 1.0f - ambiguous;
     float scene = smoothstep(0.10f, 0.35f, map.sample(mipSampler, float2(0.5f), level(16.0f)).w);
     float3 delta = mix(soft * scene, sharp, confidence * match);
-    // A residual that has just arrived fades in over what was on screen, which
-    // follows the last flow step, so its extra detail does not pop.
-    if (parameters.fresh < 1.0f) {
-        float2 back = step.sample(imageSampler, uv).rg / float2(step.get_width(), step.get_height());
-        delta = mix(shown.sample(imageSampler, uv + back).rgb, delta, parameters.fresh);
-    }
     carried.write(float4(delta, 1), p);
+    if (parameters.dumpMask > 0.5f) mask.write(float4(ambiguous, match, confidence, 1), p);
+}
+
+// Tone glide: when a new residual lands, the delta keeps its new fine detail at
+// once and takes its low-pass part partly from the delta shown on the previous
+// frame, carried along the last flow step. Both low-pass parts are the same mip
+// level of pyramids built the same way, so only the broad tone is blended.
+// (Blending against what was displayed, rather than the previous residual read
+// through its own motion map, also covers the change of gating at a landing: a
+// younger map trusts more pixels, which otherwise still steps the tone.)
+kernel void toneGlide(texture2d<float, access::sample> current [[texture(0)]],
+                      texture2d<float, access::sample> previous [[texture(1)]],
+                      texture2d<float, access::sample> step [[texture(2)]],
+                      texture2d<float, access::write> output [[texture(3)]],
+                      constant ReprojectParameters &parameters [[buffer(0)]],
+                      uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
+    float2 uv = (float2(p) + 0.5f) / float2(output.get_width(), output.get_height());
+    float2 back = step.sample(imageSampler, uv).rg / float2(step.get_width(), step.get_height());
+    if (!all(isfinite(back))) back = 0.0f;
+    float3 delta = current.sample(mipSampler, uv, level(0.0f)).rgb;
+    float3 newLow = current.sample(mipSampler, uv, level(parameters.softLevel)).rgb;
+    float3 oldLow = previous.sample(mipSampler, uv + back, level(parameters.softLevel)).rgb;
+    output.write(float4(delta + (1.0f - parameters.fresh) * (oldLow - newLow), 1), p);
 }
 
 kernel void presentFrame(texture2d<float, access::sample> original [[texture(0)]],
@@ -201,4 +236,30 @@ vertex VertexOutput screenVertex(uint id [[vertex_id]]) {
 }
 fragment float4 screenFragment(VertexOutput in [[stage_in]], texture2d<float> frame [[texture(0)]]) {
     return float4(frame.sample(imageSampler, in.uv).rgb, 1);
+}
+
+// The live overlay and preview: Catmull-Rom when the frame is enlarged (a
+// capture smaller than the window, see Capture Size), so edges and text stay
+// crisper than with bilinear filtering; exact at 1:1. Nine bilinear taps.
+fragment float4 screenFragmentCubic(VertexOutput in [[stage_in]], texture2d<float> frame [[texture(0)]]) {
+    float2 size = float2(frame.get_width(), frame.get_height());
+    float2 position = in.uv * size;
+    float2 centre = floor(position - 0.5f) + 0.5f;
+    float2 f = position - centre;
+    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    float2 w3 = f * f * (-0.5f + 0.5f * f);
+    float2 w12 = w1 + w2;
+    float2 t0 = (centre - 1.0f) / size, t3 = (centre + 2.0f) / size, t12 = (centre + w2 / w12) / size;
+    float3 c = frame.sample(imageSampler, float2(t0.x, t0.y)).rgb * w0.x * w0.y
+             + frame.sample(imageSampler, float2(t12.x, t0.y)).rgb * w12.x * w0.y
+             + frame.sample(imageSampler, float2(t3.x, t0.y)).rgb * w3.x * w0.y
+             + frame.sample(imageSampler, float2(t0.x, t12.y)).rgb * w0.x * w12.y
+             + frame.sample(imageSampler, float2(t12.x, t12.y)).rgb * w12.x * w12.y
+             + frame.sample(imageSampler, float2(t3.x, t12.y)).rgb * w3.x * w12.y
+             + frame.sample(imageSampler, float2(t0.x, t3.y)).rgb * w0.x * w3.y
+             + frame.sample(imageSampler, float2(t12.x, t3.y)).rgb * w12.x * w3.y
+             + frame.sample(imageSampler, float2(t3.x, t3.y)).rgb * w3.x * w3.y;
+    return float4(clamp(c, 0.0f, 1.0f), 1);
 }

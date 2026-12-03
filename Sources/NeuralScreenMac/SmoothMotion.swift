@@ -8,7 +8,7 @@ import ScreenCore
 /// Sequential VideoToolbox optical flow between consecutive presented frames.
 /// It shares nothing with the network's own motion estimator, so both can run
 /// at the same time.
-private final class PresentationFlow {
+final class PresentationFlow {
     static let workingSize = FrameSize(960, 540)
     private let processor = VTFrameProcessor()
     private let gridWidth: Int
@@ -63,8 +63,12 @@ private final class PresentationFlow {
 /// the scene motion. Accessed serially by RenderEngine; it never touches MLX, so
 /// it can run while the network works on an older frame.
 final class SmoothPresenter {
+    private enum Motion {
+        case videoToolbox(PresentationFlow)
+        case dis(DISFlow)
+    }
     private let surfaces: MetalFrames
-    private let flow: PresentationFlow
+    private let motion: Motion
     private let residualState: MTLComputePipelineState
     private let resetState: MTLComputePipelineState
     private let advanceState: MTLComputePipelineState
@@ -75,16 +79,27 @@ final class SmoothPresenter {
     private let residual: MTLTexture
     /// Matching costs of the candidate vectors, at the flow working size.
     private let costs: [MTLTexture]
-    /// The residual carried to the current frame, at the processing size.
-    private var carried: MTLTexture
-    private var shown: MTLTexture
-    /// The last flow step (current capture → the one before), for fading a new residual in.
+    /// Stand-in for the optional mask output when masks are not dumped.
+    private let noMask: MTLTexture
+    /// The residual carried to the current frame, at the processing size, and
+    /// after tone glide; mipmapped for the glide's low-pass reads. `lastShown`
+    /// is the one on screen.
+    private let displayed: [MTLTexture]
+    private var lastShown: MTLTexture?
+    /// The last flow step (current capture → the one before), for tone glide.
     private var lastStep: CVPixelBuffer?
     private let stillStep: MTLTexture
-    /// Displayed frames over which a newly arrived residual fades in; 0 shows it at once.
-    var fadeFrames = 0
-    private var fadeRemaining = 0
-    private var hasShown = false
+    private let glideState: MTLComputePipelineState
+    /// Tone glide: displayed frames over which the low-pass part of a newly
+    /// arrived residual moves from what was on screen to its own; 0 shows it at once.
+    var glideFrames = 0
+    private var glideRemaining = 0
+    private var glideLength = 0
+    /// Suppress the sharp residual where well-matching candidates disagree.
+    var ambiguityRejection = false
+    /// Diagnostics: write a mask per reproject (r: ambiguity, g: match, b: confidence).
+    var dumpMasks = false
+    private(set) var lastMask: CVPixelBuffer?
     private var maps: [MTLTexture]
     /// Current frame → frame of the residual in use.
     private var activeMap: MTLTexture?
@@ -104,9 +119,12 @@ final class SmoothPresenter {
 
     var hasResidual: Bool { activeMap != nil }
 
-    init(surfaces: MetalFrames, work: FrameSize) throws {
+    init(surfaces: MetalFrames, work: FrameSize, estimator: MotionEstimator = .videoToolbox) throws {
         self.surfaces = surfaces; self.work = work
-        flow = try PresentationFlow()
+        switch estimator {
+        case .videoToolbox: motion = .videoToolbox(try PresentationFlow())
+        case .dis: motion = .dis(DISFlow())
+        }
         func state(_ name: String) throws -> MTLComputePipelineState {
             guard let function = surfaces.library.makeFunction(name: name) else {
                 throw PortError.message("Shader \(name) is missing from the application resources.")
@@ -126,8 +144,9 @@ final class SmoothPresenter {
             return texture
         }
         residual = try texture(work.width, work.height)
-        carried = try texture(work.width, work.height, mipmapped: false)
-        shown = try texture(work.width, work.height, mipmapped: false)
+        noMask = try texture(1, 1, mipmapped: false)
+        displayed = try (0..<3).map { _ in try texture(work.width, work.height) }
+        glideState = try state("toneGlide")
         // A 1×1 zero vector stands in for the flow step when the picture has not moved.
         let still = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg16Float, width: 1, height: 1, mipmapped: false)
         still.usage = [.shaderRead]
@@ -146,11 +165,12 @@ final class SmoothPresenter {
     func reset() {
         activeMap = nil; activeReference = nil; pendingMap = nil; pendingReference = nil
         previousFrame = nil; frameIndex = 0; lastFlowIndex = -1
-        lastStep = nil; fadeRemaining = 0; hasShown = false
+        glideRemaining = 0; lastShown = nil; lastStep = nil
     }
 
-    private func freeMap() -> MTLTexture {
-        maps.first { $0 !== activeMap && $0 !== pendingMap }!
+    private func freeMap(excluding extra: [MTLTexture?] = []) -> MTLTexture {
+        let used = [activeMap, pendingMap] + extra
+        return maps.first { map in !used.contains { $0 === map } }!
     }
 
     private func record(_ label: String, gpu: Double, wall: Double) {
@@ -229,12 +249,12 @@ final class SmoothPresenter {
             return [original, small, current, originalWrapper, smallWrapper, currentWrapper]
         }
         defer { previousFrame = current; frameIndex += 1 }
-        lastStep = nil
+        lastStep = nil; lastFlowMilliseconds = 0
         guard let previousFrame, activeMap != nil || pendingMap != nil else { return small }
         // The estimator may only assume continuity when it also saw the previous pair.
         let began = ProcessInfo.processInfo.systemUptime
-        let vectors = try await flow.process(previous: previousFrame, current: current, index: frameIndex,
-                                             sequential: lastFlowIndex == frameIndex - 1)
+        let vectors = try await estimateMotion(previous: previousFrame, current: current)
+        lastFlowMilliseconds = (ProcessInfo.processInfo.systemUptime - began) * 1000
         record("flow", gpu: 0, wall: ProcessInfo.processInfo.systemUptime - began)
         lastFlowIndex = frameIndex
         lastStep = vectors.backward
@@ -254,7 +274,7 @@ final class SmoothPresenter {
             }
             if let map = pendingMap, let reference = pendingReference {
                 let (wrapper, referenceTexture) = try surfaces.texture(reference)
-                let next = maps.first { $0 !== activeMap && $0 !== pendingMap && $0 !== nextActive }!
+                let next = freeMap(excluding: [nextActive])
                 try compute(command, advanceState, textures: [backward, forward, map, currentTexture, referenceTexture, next],
                             width: next.width, height: next.height)
                 retained += [reference, wrapper]; nextPending = next
@@ -264,6 +284,28 @@ final class SmoothPresenter {
         if let nextActive { activeMap = nextActive }
         if let nextPending { pendingMap = nextPending }
         return small
+    }
+
+    /// Wall milliseconds of the last motion estimate (0 when none ran).
+    private(set) var lastFlowMilliseconds = 0.0
+
+    private func estimateMotion(previous: CVPixelBuffer, current: CVPixelBuffer) async throws -> (forward: CVPixelBuffer, backward: CVPixelBuffer) {
+        switch motion {
+        case .videoToolbox(let flow):
+            return try await flow.process(previous: previous, current: current, index: frameIndex,
+                                          sequential: lastFlowIndex == frameIndex - 1)
+        case .dis(let estimator):
+            let grid = estimator.gridSize(width: CVPixelBufferGetWidth(current), height: CVPixelBufferGetHeight(current))
+            let forward = try surfaces.allocateFlow(FrameSize(grid.width, grid.height))
+            let backward = try surfaces.allocateFlow(FrameSize(grid.width, grid.height))
+            let buffers = UncheckedBuffers(values: [previous, current, forward, backward])
+            // Off the caller's executor: two CPU cores for a millisecond or two.
+            try await Task.detached(priority: .userInitiated) {
+                let flows = try estimator.process(previous: buffers.values[0], current: buffers.values[1])
+                DISFlow.write(flows.forward, to: buffers.values[2]); DISFlow.write(flows.backward, to: buffers.values[3])
+            }.value
+            return (forward, backward)
+        }
     }
 
     /// The network starts on the frame most recently passed to `advance`.
@@ -304,6 +346,9 @@ final class SmoothPresenter {
         guard let pendingMap, let pendingReference else { return }
         let (inputWrapper, inputTexture) = try surfaces.texture(input)
         let (processedWrapper, processedTexture) = try surfaces.texture(processed)
+        // Tone glide starts from what is on screen now.
+        glideRemaining = lastShown != nil ? glideFrames : 0; glideLength = glideFrames
+        let residual = self.residual
         try submit { command in
             try compute(command, residualState, textures: [inputTexture, processedTexture, residual],
                         width: work.width, height: work.height)
@@ -313,7 +358,6 @@ final class SmoothPresenter {
         }
         activeMap = pendingMap; activeReference = pendingReference
         self.pendingMap = nil; self.pendingReference = nil
-        fadeRemaining = hasShown ? fadeFrames : 0
     }
 
     /// Carry the residual in use to the most recent capture and add it to `original`,
@@ -329,25 +373,48 @@ final class SmoothPresenter {
         // Both at the flow working size: the residual's source frame and this frame.
         let (referenceWrapper, referenceTexture) = try surfaces.texture(activeReference)
         let (currentWrapper, currentTexture) = try surfaces.texture(previousFrame)
-        let fresh: Float = fadeRemaining > 0 ? 1 - Float(fadeRemaining) / Float(fadeFrames + 1) : 1
-        var stepTexture = stillStep, stepWrapper: Any = stillStep
-        if fresh < 1, let lastStep { (stepWrapper, stepTexture) = try surfaces.texture(lastStep) }
+        // Tone glide: over two frames the low-pass part takes 2/3, then 1/3, of
+        // what was on screen before the new residual landed.
+        let previousShown = lastShown
+        let gliding = glideRemaining > 0 && previousShown != nil
+        let fresh: Float = gliding ? 1 - Float(glideRemaining) / Float(glideLength + 1) : 1
+        glideRemaining = max(0, glideRemaining - 1)
+        let carried = displayed.first { $0 !== previousShown }!
+        let glided = displayed.first { $0 !== previousShown && $0 !== carried }!
+        let shown = gliding ? glided : carried
         // After this call the picture on screen has not moved until the next `advance`.
+        var stepTexture = stillStep, stepWrapper: Any = stillStep
+        if gliding, let lastStep { (stepWrapper, stepTexture) = try surfaces.texture(lastStep) }
         let stepBuffer: Any = lastStep as Any
-        lastStep = nil; fadeRemaining = max(0, fadeRemaining - 1)
-        swap(&carried, &shown)
-        hasShown = true
+        lastStep = nil
+        var mask: (buffer: CVPixelBuffer, wrapper: CVMetalTexture, texture: MTLTexture)?
+        if dumpMasks {
+            let buffer = try surfaces.allocate(work)
+            let (wrapper, texture) = try surfaces.texture(buffer)
+            mask = (buffer, wrapper, texture)
+        }
+        let flags: [Float] = [split, softLevel, fresh, ambiguityRejection ? 1 : 0, mask != nil ? 1 : 0]
+        let residual = self.residual
         try await run("reproject") { command in
             try compute(command, costsState, textures: [activeMap, referenceTexture, currentTexture] + costs,
                         width: costs[0].width, height: costs[0].height)
-            // `shown` now holds this frame's result and `carried` the one before it.
-            try compute(command, carryState, textures: [residual, activeMap] + costs + [shown, carried, stepTexture],
-                        width: work.width, height: work.height, bytes: [split, softLevel, fresh])
+            try compute(command, carryState, textures: [residual, activeMap] + costs + [carried, mask?.texture ?? noMask],
+                        width: work.width, height: work.height, bytes: flags)
+            if gliding, let previousShown {
+                // Both low-pass parts come from mip pyramids built the same way: matched filters.
+                try mipmaps(command, carried); try mipmaps(command, previousShown)
+                try compute(command, glideState, textures: [carried, previousShown, stepTexture, glided],
+                            width: work.width, height: work.height, bytes: flags)
+            }
             try compute(command, presentState, textures: [originalTexture, shown, outputTexture],
-                        width: size.width, height: size.height, bytes: [split, softLevel, fresh])
-            return [original, output, originalWrapper, outputWrapper,
-                    activeReference, previousFrame, referenceWrapper, currentWrapper, stepWrapper, stepBuffer]
+                        width: size.width, height: size.height, bytes: flags)
+            var retained: [Any] = [original, output, originalWrapper, outputWrapper,
+                                   activeReference, previousFrame, referenceWrapper, currentWrapper, stepWrapper, stepBuffer]
+            if let mask { retained += [mask.buffer, mask.wrapper] }
+            return retained
         }
+        lastShown = shown
+        lastMask = mask?.buffer
         return output
     }
 }
@@ -364,3 +431,6 @@ private final class DeferredFailure: @unchecked Sendable {
 
 /// Immutable ownership only; the completion handler never reads the values.
 private struct RetainedObjects: @unchecked Sendable { let values: [Any] }
+
+/// Pixel buffers handed to the motion estimator's task; the caller awaits it.
+private struct UncheckedBuffers: @unchecked Sendable { let values: [CVPixelBuffer] }

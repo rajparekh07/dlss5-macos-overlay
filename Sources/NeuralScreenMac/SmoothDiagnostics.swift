@@ -79,6 +79,19 @@ enum SmoothDiagnostics {
         settings.matrixUnits = false
         var smoothSettings = settings; smoothSettings.smoothMotion = true
         smoothSettings.matrixUnits = !CommandLine.arguments.contains("--reference-kernels")
+        // Presentation variants: `--no-tone-glide`, `--ambiguity`, `--estimator dis`.
+        if CommandLine.arguments.contains("--no-tone-glide") { smoothSettings.toneGlide = false }
+        if CommandLine.arguments.contains("--tone-glide") { smoothSettings.toneGlide = true }
+        if CommandLine.arguments.contains("--ambiguity") { smoothSettings.ambiguityRejection = true }
+        if CommandLine.arguments.contains("--no-ambiguity") { smoothSettings.ambiguityRejection = false }
+        if let estimator = Diagnostics.argument("--estimator") {
+            smoothSettings.motionEstimator = estimator == "dis" ? .dis : .videoToolbox
+        }
+
+        if CommandLine.arguments.contains("--flow-eval") {
+            try await evaluateFlow(frames: frames, settings: settings, surfaces: surfaces, model: model)
+            return
+        }
 
         if CommandLine.arguments.contains("--kernel-compare") {
             // The network on every frame with the reference kernels and with the
@@ -107,56 +120,127 @@ enum SmoothDiagnostics {
         }
 
         // Quality in virtual time, against the network run on every frame.
-        let reference = try RenderEngine(), smooth = try RenderEngine()
-        try await reference.loadModel(model); try await smooth.loadModel(model)
-        // With duplicated captures a result still lands `latency` source frames after its capture.
-        await smooth.setFixedNetworkLatency(frames: latency * duplicates)
-        if let fade = Diagnostics.argument("--fade").flatMap({ Int($0) }) { await smooth.setResidualFade(frames: fade) }
+        // `--variants "name:opt,opt;…"` scores several presentation variants against
+        // the same reference frames in one run (options: fade=N, glide, noglide,
+        // ambiguity, dis, vt), so run-to-run noise in the reference cancels.
+        struct Variant {
+            let name: String
+            var settings: RenderSettings
+            var fade: Int?
+            let engine: RenderEngine
+            var metrics = SmoothMetricsAccumulator()
+            var errors = [Double](), freshDetail = [Double](), agedDetail = [Double](), lastAge = 0.0, lastDetail = 0.0
+        }
+        var variants = [Variant]()
+        let fadeArgument = Diagnostics.argument("--fade").flatMap { Int($0) }
+        if let specs = Diagnostics.argument("--variants") {
+            for spec in specs.split(separator: ";") {
+                let parts = spec.split(separator: ":", maxSplits: 1)
+                var variantSettings = smoothSettings, fade = fadeArgument
+                for option in (parts.count > 1 ? parts[1] : "").split(separator: ",") {
+                    switch option {
+                    case "glide": variantSettings.toneGlide = true
+                    case "noglide": variantSettings.toneGlide = false
+                    case "ambiguity": variantSettings.ambiguityRejection = true
+                    case "noambiguity": variantSettings.ambiguityRejection = false
+                    case "dis": variantSettings.motionEstimator = .dis
+                    case "vt": variantSettings.motionEstimator = .videoToolbox
+                    default:
+                        if option.hasPrefix("fade="), let frames = Int(option.dropFirst(5)) { fade = frames }
+                        else { throw PortError.message("Unknown variant option \(option)") }
+                    }
+                }
+                variants.append(Variant(name: String(parts[0]), settings: variantSettings, fade: fade, engine: try RenderEngine()))
+            }
+        } else {
+            variants.append(Variant(name: "smooth", settings: smoothSettings, fade: fadeArgument, engine: try RenderEngine()))
+        }
+        let reference = try RenderEngine()
+        try await reference.loadModel(model)
+        let dumpMasks = CommandLine.arguments.contains("--dump-masks")
+        for variant in variants {
+            try await variant.engine.loadModel(model)
+            // With duplicated captures a result still lands `latency` source frames after its capture.
+            await variant.engine.setFixedNetworkLatency(frames: latency * duplicates)
+            await variant.engine.setResidualFade(frames: variant.fade)
+            await variant.engine.setDumpMasks(dumpMasks)
+        }
+        let smooth = variants[0].engine
+        smoothSettings = variants[0].settings
         let epoch = ProcessInfo.processInfo.systemUptime
         var exact = [CVPixelBuffer]()
-        var smoothErrors = [Double](), staleErrors = [Double](), originalErrors = [Double]()
+        var staleErrors = [Double](), originalErrors = [Double]()
         // Fine detail relative to the ideal frame, on the first frame a residual is
         // shown and on the last frame before the next one: a gap is a visible pulse.
-        var freshDetail = [Double](), agedDetail = [Double](), lastAge = 0.0, lastDetail = 0.0
-        // `--timing-only` skips the quality pass.
+        // `--timing-only` skips the quality pass; `--no-metrics` skips the slower metrics.
+        let detailedMetrics = !CommandLine.arguments.contains("--no-metrics")
         for (i, pixels) in (CommandLine.arguments.contains("--timing-only") ? [] : frames).enumerated() {
             let captured = CapturedFrame(pixels: pixels, capturedAt: epoch + Double(i) / 30)
             let ideal = try await reference.process(captured, settings: settings)
-            let shown = try await smooth.process(captured, settings: smoothSettings)
-            // The repeats of this source frame: nothing new to estimate, and unless a
-            // result landed on them, the same buffer comes back.
-            for copy in 1..<duplicates {
-                _ = try await smooth.process(CapturedFrame(pixels: repeats[i],
-                    capturedAt: epoch + (Double(i) + Double(copy) / Double(duplicates)) / 30), settings: smoothSettings)
+            var shownFrames = [RenderedFrame]()
+            for variant in variants {
+                shownFrames.append(try await variant.engine.process(captured, settings: variant.settings))
+                // The repeats of this source frame: nothing new to estimate, and unless a
+                // result landed on them, the same buffer comes back.
+                for copy in 1..<duplicates {
+                    _ = try await variant.engine.process(CapturedFrame(pixels: repeats[i],
+                        capturedAt: epoch + (Double(i) + Double(copy) / Double(duplicates)) / 30), settings: variant.settings)
+                }
             }
             exact.append(ideal.pixels)
             guard i >= 2 * latency else { continue }
             // Without Smooth Motion the screen still shows the last frame the network finished.
             let staleIndex = (i / latency - 1) * latency
-            let smoothError = Diagnostics.difference(shown.pixels, ideal.pixels)
             let staleError = Diagnostics.difference(exact[staleIndex], ideal.pixels)
             let originalError = Diagnostics.difference(pixels, ideal.pixels)
-            smoothErrors.append(smoothError); staleErrors.append(staleError); originalErrors.append(originalError)
-            let relativeDetail = detail(shown.pixels) / max(0.001, detail(ideal.pixels))
-            let age = shown.smooth?.residualAgeMilliseconds ?? 0
-            if age < lastAge { freshDetail.append(relativeDetail); if lastDetail > 0 { agedDetail.append(lastDetail) } }
-            lastAge = age; lastDetail = relativeDetail
-            print(String(format: "frame %d: smooth %.5f  held-frame %.5f  unprocessed %.5f  residual age %.0f ms  detail %.3f",
-                i, smoothError, staleError, originalError, age, relativeDetail))
+            staleErrors.append(staleError); originalErrors.append(originalError)
+            let motion = detailedMetrics ? try SmoothMetrics.motion(current: pixels, previous: frames[i - 1]) : nil
+            var line = String(format: "frame %d:", i)
+            for (index, shown) in shownFrames.enumerated() {
+                let smoothError = Diagnostics.difference(shown.pixels, ideal.pixels)
+                variants[index].errors.append(smoothError)
+                let relativeDetail = detail(shown.pixels) / max(0.001, detail(ideal.pixels))
+                let age = shown.smooth?.residualAgeMilliseconds ?? 0
+                if detailedMetrics {
+                    try variants[index].metrics.add(index: i, original: pixels, previousOriginal: frames[i - 1], ideal: ideal.pixels,
+                        shown: shown.pixels, smoothError: smoothError, age: age, sourceFrameMilliseconds: 1000.0 / 30, motion: motion)
+                }
+                if age < variants[index].lastAge {
+                    variants[index].freshDetail.append(relativeDetail)
+                    if variants[index].lastDetail > 0 { variants[index].agedDetail.append(variants[index].lastDetail) }
+                }
+                variants[index].lastAge = age; variants[index].lastDetail = relativeDetail
+                line += String(format: " %@ %.5f", variants[index].name, smoothError)
+                if index == 0 { line += String(format: " (residual age %.0f ms, detail %.3f)", age, relativeDetail) }
+            }
+            print(line + String(format: "  held-frame %.5f  unprocessed %.5f", staleError, originalError))
             if dump.contains(i) {
                 try ImageExport.writePNG(pixels, to: directory.appendingPathComponent("frame-\(i)-original.png"))
                 try ImageExport.writePNG(ideal.pixels, to: directory.appendingPathComponent("frame-\(i)-network.png"))
-                try ImageExport.writePNG(shown.pixels, to: directory.appendingPathComponent("frame-\(i)-smooth.png"))
                 try ImageExport.writePNG(exact[staleIndex], to: directory.appendingPathComponent("frame-\(i)-held.png"))
+                for (index, shown) in shownFrames.enumerated() {
+                    let suffix = variants.count > 1 ? "-\(variants[index].name)" : ""
+                    try ImageExport.writePNG(shown.pixels, to: directory.appendingPathComponent("frame-\(i)-smooth\(suffix).png"))
+                    if dumpMasks, let mask = await variants[index].engine.lastMask() {
+                        try ImageExport.writePNG(mask, to: directory.appendingPathComponent("frame-\(i)-mask\(suffix).png"))
+                    }
+                }
             }
         }
         func mean(_ values: [Double]) -> Double { values.reduce(0, +) / Double(max(1, values.count)) }
-        print(String(format: "QUALITY MAE against the network on every frame, residual held %d frames: smooth %.5f, held frame %.5f, unprocessed %.5f",
-            latency, mean(smoothErrors), mean(staleErrors), mean(originalErrors)))
-        if !freshDetail.isEmpty, !agedDetail.isEmpty {
-            print(String(format: "DETAIL relative to the ideal frame: %.3f on a fresh residual, %.3f on its last frame (pulse %.3f)",
-                mean(freshDetail), mean(agedDetail), mean(freshDetail) - mean(agedDetail)))
+        for variant in variants {
+            if variants.count > 1 { print("== VARIANT \(variant.name): glide \(variant.fade.map(String.init) ?? (variant.settings.toneGlide ? "2" : "0")) frames, ambiguity rejection \(variant.settings.ambiguityRejection), motion \(variant.settings.motionEstimator.rawValue)") }
+            print(String(format: "QUALITY MAE against the network on every frame, residual held %d frames: smooth %.5f, held frame %.5f, unprocessed %.5f",
+                latency, mean(variant.errors), mean(staleErrors), mean(originalErrors)))
+            if !variant.freshDetail.isEmpty, !variant.agedDetail.isEmpty {
+                print(String(format: "DETAIL relative to the ideal frame: %.3f on a fresh residual, %.3f on its last frame (pulse %.3f)",
+                    mean(variant.freshDetail), mean(variant.agedDetail), mean(variant.freshDetail) - mean(variant.agedDetail)))
+            }
+            if !variant.errors.isEmpty, detailedMetrics { variant.metrics.printSummary() }
         }
+        let smoothErrors = variants[0].errors, metrics = variants[0].metrics
+        var variantReports = [String: Any]()
+        for variant in variants { variantReports[variant.name] = ["smoothMAE": mean(variant.errors), "metrics": variant.metrics.report] }
 
         // Timing in real time: a capture arrives every 1/fps and, as in a live session,
         // the newest one waits while the engine is busy. Direct and Smooth Motion
@@ -205,7 +289,9 @@ enum SmoothDiagnostics {
         }
         var report: [String: Any] = ["frames": frames.count, "latencyFrames": latency,
             "processingWidth": settings.processingLongEdge, "temporal": settings.temporal, "captureFPS": fps,
-            "smoothMAE": mean(smoothErrors), "heldFrameMAE": mean(staleErrors), "unprocessedMAE": mean(originalErrors)]
+            "smoothMAE": mean(smoothErrors), "heldFrameMAE": mean(staleErrors), "unprocessedMAE": mean(originalErrors),
+            "metrics": metrics.report, "variants": variantReports, "toneGlide": smoothSettings.toneGlide,
+            "ambiguityRejection": smoothSettings.ambiguityRejection, "motionEstimator": smoothSettings.motionEstimator.rawValue]
         if seconds > 0 {
             var direct = [Timing](), smoothed = [Timing]()
             for _ in 0..<max(1, Int(Diagnostics.argument("--rounds") ?? "2") ?? 2) {
@@ -284,5 +370,76 @@ enum SmoothDiagnostics {
         print("PASS Smooth Motion survives split, control changes, direct mode, a capture gap and bypass")
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             .write(to: directory.appendingPathComponent("smooth.json"))
+    }
+
+    /// `--flow-eval`: scores the presentation motion estimators on their own, as
+    /// Fable's floweval.py did: the photometric error of one warped step, and how
+    /// well the network's residual from three source frames back, carried along
+    /// the chained motion without any gating, predicts the current residual.
+    @MainActor static func evaluateFlow(frames: [CVPixelBuffer], settings: RenderSettings,
+                                        surfaces: MetalFrames, model: URL) async throws {
+        let reference = try RenderEngine()
+        try await reference.loadModel(model)
+        let grid = PresentationFlow.workingSize
+        let work = FrameSize(CVPixelBufferGetWidth(frames[0]), CVPixelBufferGetHeight(frames[0]))
+            .processing(longEdge: settings.processingLongEdge)
+        var working = [CVPixelBuffer](), images = [RGBImage](), residuals = [RGBImage]()
+        let epoch = ProcessInfo.processInfo.systemUptime
+        for (i, pixels) in frames.enumerated() {
+            let ideal = try await reference.process(CapturedFrame(pixels: pixels, capturedAt: epoch + Double(i) / 30), settings: settings)
+            let small = try await surfaces.resize(pixels, to: work)
+            working.append(try await surfaces.resize(small.buffer, to: grid, half: true).buffer)
+            images.append(RGBImage(try await surfaces.resize(small.buffer, to: grid).buffer))
+            let factor = max(1, CVPixelBufferGetWidth(pixels) / grid.width)
+            residuals.append(RGBImage(ideal.pixels, factor: factor) - RGBImage(pixels, factor: factor))
+        }
+        let span = 3
+        func score(_ name: String, _ flows: [DISFlow.Flow?], milliseconds: [Double]) {
+            var photometric = [Double](), transfer = [Double]()
+            for i in 1..<frames.count {
+                guard let step = flows[i] else { continue }
+                photometric.append((images[i - 1].warped(by: step) - images[i]).meanAbs)
+                guard i >= span, let start = flows[i] else { continue }
+                var chain = start
+                for k in 1..<span { if let earlier = flows[i - k] { chain = chain.chained(with: earlier) } }
+                transfer.append((residuals[i - span].warped(by: chain) - residuals[i]).meanAbs)
+            }
+            func mean(_ values: [Double]) -> Double { values.reduce(0, +) / Double(max(1, values.count)) }
+            let sorted = milliseconds.sorted()
+            print(String(format: "FLOW %@: photometric 1-step %.5f, residual transfer over %d frames %.5f; %.2f ms per pair (median %.2f, max %.2f)",
+                name, mean(photometric), span, mean(transfer), mean(milliseconds),
+                sorted.isEmpty ? 0 : sorted[sorted.count / 2], sorted.last ?? 0))
+        }
+        // No motion at all, for scale.
+        score("none", [nil] + (1..<frames.count).map { _ in DISFlow.Flow(width: 240, height: 135) }, milliseconds: [])
+        let flow = try PresentationFlow()
+        var flows: [DISFlow.Flow?] = [nil], times = [Double]()
+        for i in 1..<frames.count {
+            let began = ProcessInfo.processInfo.systemUptime
+            let vectors = try await flow.process(previous: working[i - 1], current: working[i], index: i, sequential: i > 1)
+            times.append((ProcessInfo.processInfo.systemUptime - began) * 1000)
+            flows.append(DISFlow.Flow(buffer: vectors.backward))
+        }
+        score("VideoToolbox", flows, milliseconds: times)
+        var presets: [(String, DISFlow.Preset)] = [("DIS realtime", DISFlow.realtime)]
+        // `--dis-presets level,stride,iterations,smoothing[,stripes];…` adds variants to compare.
+        for spec in (Diagnostics.argument("--dis-presets") ?? "").split(separator: ";") {
+            let v = spec.split(separator: ",").compactMap { Int($0) }
+            guard v.count >= 4 else { continue }
+            presets.append(("DIS \(spec)", DISFlow.Preset(finestLevel: v[0], patch: 8, stride: v[1], iterations: v[2],
+                                                          smoothing: v[3], stripes: v.count > 4 ? v[4] : 1)))
+        }
+        if CommandLine.arguments.contains("--dis-reference") { presets.append(("DIS reference", DISFlow.reference)) }
+        for (name, preset) in presets {
+            let estimator = DISFlow(preset: preset)
+            flows = [nil]; times = []
+            for i in 1..<frames.count {
+                let began = ProcessInfo.processInfo.systemUptime
+                let vectors = try estimator.process(previous: working[i - 1], current: working[i])
+                times.append((ProcessInfo.processInfo.systemUptime - began) * 1000)
+                flows.append(vectors.backward)
+            }
+            score(name, flows, milliseconds: times)
+        }
     }
 }

@@ -58,14 +58,23 @@ final class MetalFrames {
         cache = created
     }
 
+    /// A two-channel half-float buffer, the format of an optical flow field.
+    func allocateFlow(_ size: FrameSize) throws -> CVPixelBuffer {
+        try allocate(size, format: kCVPixelFormatType_TwoComponent16Half)
+    }
+
     func allocate(_ size: FrameSize, half: Bool = false) throws -> CVPixelBuffer {
-        let key = "\(size.width)x\(size.height)-\(half)"
+        try allocate(size, format: half ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA)
+    }
+
+    private func allocate(_ size: FrameSize, format: OSType) throws -> CVPixelBuffer {
+        let key = "\(size.width)x\(size.height)-\(format)"
         if pools[key] == nil {
             var pool: CVPixelBufferPool?
             let attributes: [String: Any] = [
                 kCVPixelBufferWidthKey as String: size.width,
                 kCVPixelBufferHeightKey as String: size.height,
-                kCVPixelBufferPixelFormatTypeKey as String: half ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA,
+                kCVPixelBufferPixelFormatTypeKey as String: format,
                 kCVPixelBufferMetalCompatibilityKey as String: true,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:]
             ]
@@ -73,7 +82,7 @@ final class MetalFrames {
                 throw PortError.message("Could not allocate buffer \(key).")
             }
             // A resize must not retain pools for every intermediate geometry.
-            if pools.count >= 6 { pools.removeAll(); CVMetalTextureCacheFlush(cache, 0) }
+            if pools.count >= 8 { pools.removeAll(); CVMetalTextureCacheFlush(cache, 0) }
             pools[key] = pool
         }
         var buffer: CVPixelBuffer?
@@ -101,8 +110,8 @@ final class MetalFrames {
         return (wrapper, texture)
     }
 
-    func resize(_ buffer: CVPixelBuffer, to size: FrameSize) async throws -> MLXPixelBuffer {
-        let output = try allocate(size)
+    func resize(_ buffer: CVPixelBuffer, to size: FrameSize, half: Bool = false) async throws -> MLXPixelBuffer {
+        let output = try allocate(size, half: half)
         try await dispatch(resizeState, buffers: [buffer, output], output: size)
         return MLXPixelBuffer(output)
     }
