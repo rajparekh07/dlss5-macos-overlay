@@ -127,4 +127,15 @@ The only frames available when this was built were not raw captures: `runner`
 was cut from a macOS screen recording made while the overlay was running (its
 pixels are already overlay output, rescaled and video-compressed), and
 `fast`/`pan`/`static`/`cut` are synthetic pans over one screenshot. The pilot
-on them is a pipeline smoke test, not evidence of quality on the game.
+on them is a pipeline smoke test, not evidence of quality on the game:
+
+- Trained on the synthetic clips, tested on `runner` (unseen scene): plain
+  0.0118 and refiner 0.0064 MAE against the teacher, versus Smooth Motion 0.0062
+  and raw 0.0122. Trained on `runner`, tested on the synthetic clips: plain
+  0.114 (far worse than raw 0.0105) and refiner 0.0103 (Smooth Motion 0.0028).
+  Neither variant transfers across scenes from this little data.
+- Same clip, later frames held out (not a strict split): refiner 0.0051, plain
+  0.0062, Smooth Motion 0.0065; moving edges 0.0196 / 0.0225 / 0.0244.
+- The student pass costs about 1–3 ms of GPU time per 1080p frame on an M5 Pro
+  (1.0 ms when the GPU was otherwise quiet; guide network about 0.9 ms,
+  slice/apply about 0.15 ms).

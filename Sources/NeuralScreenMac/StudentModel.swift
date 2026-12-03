@@ -105,6 +105,8 @@ final class StudentModel {
         let textures: [MTLTexture]
     }
     private var scratch: Scratch?
+    /// Diagnostics: 1 = guide network only, 2 = slice/apply only, 3 = both.
+    var stages = 3
 
     init(url: URL, device: MTLDevice) throws {
         self.device = device
@@ -222,11 +224,12 @@ final class StudentModel {
             throw PortError.message("Could not create the Metal compute encoder.")
         }
         let source = smooth ?? original
+        if stages & 1 != 0 {
         encoder.setComputePipelineState(downsample)
         encoder.setTexture(original, index: 0); encoder.setTexture(source, index: 1)
         encoder.setBuffer(s.input, offset: 0, index: 0)
-        var down: [UInt32] = [UInt32(s.low.0), UInt32(s.low.1), refiner ? 1 : 0]
-        encoder.setBytes(&down, length: 12, index: 1)
+        var down: [UInt32] = [UInt32(s.low.0), UInt32(s.low.1), refiner ? 1 : 0, 0]
+        encoder.setBytes(&down, length: 16, index: 1)
         var scale = residualScale
         encoder.setBytes(&scale, length: 4, index: 2)
         encoder.dispatchThreads(MTLSize(width: s.low.0, height: s.low.1, depth: 1),
@@ -243,8 +246,9 @@ final class StudentModel {
                 outputChannels: UInt32(layer.output), stride: UInt32(layer.stride), kernel: UInt32(layer.kernel),
                 relu: relu ? 1 : 0, add: add == nil ? 0 : 1)
             encoder.setBytes(&p, length: MemoryLayout<ConvolutionParameters>.stride, index: 5)
-            encoder.dispatchThreads(MTLSize(width: outSize.0, height: outSize.1, depth: layer.output),
-                                    threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 4))
+            // Every layer has a multiple of four output channels; each thread computes four.
+            encoder.dispatchThreads(MTLSize(width: outSize.0, height: outSize.1, depth: layer.output / 4),
+                                    threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 2))
         }
         func fc(_ layer: Layer, _ input: MTLBuffer, _ output: MTLBuffer, relu: Bool) {
             encoder.memoryBarrier(scope: .buffers)
@@ -283,6 +287,8 @@ final class StudentModel {
         encoder.dispatchThreads(MTLSize(width: s.d3.0, height: s.d3.1, depth: bins),
                                 threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
         encoder.memoryBarrier(scope: .textures)
+        }
+        if stages & 2 != 0 {
         encoder.setComputePipelineState(apply)
         encoder.setTexture(original, index: 0); encoder.setTexture(source, index: 1)
         for (index, texture) in s.textures.enumerated() { encoder.setTexture(texture, index: 2 + index) }
@@ -292,6 +298,7 @@ final class StudentModel {
         encoder.setBytes(&applyParameters, length: 8, index: 1)
         encoder.dispatchThreads(MTLSize(width: output.width, height: output.height, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        }
         encoder.endEncoding()
     }
 
@@ -330,6 +337,7 @@ final class StudentModel {
     };
 
     // Zero-padded k×k convolution (k = 1 or 3), channel-major float buffers.
+    // Each thread computes four consecutive output channels and reuses its input reads.
     kernel void studentConvolution(device const float *input [[buffer(0)]],
                                    device float *output [[buffer(1)]],
                                    device const float *weights [[buffer(2)]],
@@ -337,27 +345,31 @@ final class StudentModel {
                                    device const float *add [[buffer(4)]],
                                    constant ConvolutionParameters &p [[buffer(5)]],
                                    uint3 g [[thread_position_in_grid]]) {
-        if (g.x >= p.outputWidth || g.y >= p.outputHeight || g.z >= p.outputChannels) return;
+        uint o = g.z * 4;
+        if (g.x >= p.outputWidth || g.y >= p.outputHeight || o >= p.outputChannels) return;
         int pad = int(p.size) / 2;
         int ox = int(g.x * p.stride) - pad, oy = int(g.y * p.stride) - pad;
-        float sum = bias[g.z];
-        uint plane = p.inputWidth * p.inputHeight, taps = p.size * p.size;
+        float4 sum = float4(bias[o], bias[o + 1], bias[o + 2], bias[o + 3]);
+        uint plane = p.inputWidth * p.inputHeight, taps = p.size * p.size, filter = p.inputChannels * taps;
         for (uint c = 0; c < p.inputChannels; c++) {
             device const float *source = input + c * plane;
-            device const float *w = weights + (g.z * p.inputChannels + c) * taps;
+            device const float *w = weights + o * filter + c * taps;
             for (uint ky = 0; ky < p.size; ky++) {
                 int y = oy + int(ky);
                 if (y < 0 || y >= int(p.inputHeight)) continue;
                 for (uint kx = 0; kx < p.size; kx++) {
                     int x = ox + int(kx);
                     if (x < 0 || x >= int(p.inputWidth)) continue;
-                    sum += source[y * int(p.inputWidth) + x] * w[ky * p.size + kx];
+                    float v = source[y * int(p.inputWidth) + x];
+                    uint t = ky * p.size + kx;
+                    sum += v * float4(w[t], w[filter + t], w[2 * filter + t], w[3 * filter + t]);
                 }
             }
         }
-        if (p.add) sum += add[g.z];
+        if (p.add) sum += float4(add[o], add[o + 1], add[o + 2], add[o + 3]);
         if (p.relu) sum = max(sum, 0.0f);
-        output[(g.z * p.outputHeight + g.y) * p.outputWidth + g.x] = sum;
+        uint area = p.outputWidth * p.outputHeight, i = g.y * p.outputWidth + g.x;
+        for (uint j = 0; j < 4; j++) output[(o + j) * area + i] = sum[j];
     }
 
     kernel void studentMean(device const float *input [[buffer(0)]], device float *output [[buffer(1)]],

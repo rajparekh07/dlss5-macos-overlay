@@ -88,7 +88,7 @@ class Session:
         if crop:
             x0, y0, cw, ch = crop
             a = a[y0:y0 + ch, x0:x0 + cw]
-        return torch.from_numpy(np.ascontiguousarray(a)).permute(2, 0, 1).float().unsqueeze(0) / 255
+        return torch.from_numpy(np.array(a)).permute(2, 0, 1).float().unsqueeze(0) / 255
 
     def low_input(self, i, refiner, residual_scale):
         low = torch.from_numpy(np.asarray(self.low[i], dtype=np.float32)).unsqueeze(0)

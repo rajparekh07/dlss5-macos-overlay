@@ -241,6 +241,17 @@ enum StudentDiagnostics {
             walls.append((runtime.profile.wall - before.wall) * 1000); gpus.append((runtime.profile.gpu - before.gpu) * 1000)
         }
         let size = FrameSize(CVPixelBufferGetWidth(frames[0]), CVPixelBufferGetHeight(frames[0]))
+        for (stage, label) in [(1, "guide network"), (2, "slice and apply")] {
+            student.stages = stage
+            var stageGPU = [Double]()
+            for round in 0..<40 {
+                let before = runtime.profile
+                _ = try await runtime.enhance(original: frames[round % frames.count], smooth: frames[(round + 1) % frames.count], split: 0)
+                if round >= 5 { stageGPU.append((runtime.profile.gpu - before.gpu) * 1000) }
+            }
+            print(String(format: "  %@ alone: GPU %.2f ms median", label, percentile(stageGPU, 0.5)))
+        }
+        student.stages = 3
         print(String(format: "STUDENT PASS at %dx%d, idle GPU: GPU %.2f ms median (p95 %.2f), wall %.2f ms median (p95 %.2f)",
             size.width, size.height, percentile(gpus, 0.5), percentile(gpus, 0.95), percentile(walls, 0.5), percentile(walls, 0.95)))
 
