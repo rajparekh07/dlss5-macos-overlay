@@ -390,6 +390,28 @@ enum NeuralRenderingMatrixWindowBlock {
       }
       """#
 
+  // Block 66 (the last upsample block): the tokens are the projected decoder
+  // output, nearest-upsampled, plus the scaled skip, published (like the
+  // upsample merge kernel).
+  private static let upGatherSource = #"""
+      const device half4* low4 = (const device half4*)low;
+      const device half4* skip4 = (const device half4*)skip;
+      const device half4* skipScale4 = (const device half4*)skipScale;
+      const uint lowWidth = params[5];
+      for (uint i = tid; i < 512; i += 128) {
+        const uint token = i / 8;
+        const int y = rowY0 + int(token / 8), x = colX0 + int(token % 8);
+        half4 value = half4(0.0h);
+        if (y >= 0 && y < int(height) && x >= 0 && x < int(width)) {
+          half4 upsampled = low4[((uint(y) / 2) * lowWidth + uint(x) / 2) * 8 + i % 8];
+          half4 scaledSkip = skip4[(uint(y) * width + uint(x)) * 8 + i % 8] * skipScale4[i % 8];
+          value = mlxdlss_e4m3_half(upsampled + scaledSkip);
+        }
+        X4[i] = value;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      """#
+
   // Block 70: the tokens are the decoder output, nearest-upsampled and scaled,
   // plus the scaled full-resolution skip.
   private static let postGatherSource = #"""
@@ -465,6 +487,14 @@ enum NeuralRenderingMatrixWindowBlock {
     inputNames: ["input", "downWeight"] + blockInputs,
     outputNames: ["output"],
     source: preludeSource + gatherSource + coreSource + downSinkSource,
+    header: header
+  )
+
+  private static let upKernel = MLXFast.metalKernel(
+    name: "mlxdlss_matrix_window_block_up",
+    inputNames: ["low", "skip", "skipScale"] + blockInputs,
+    outputNames: ["output"],
+    source: preludeSource + upGatherSource + coreSource + sinkSource,
     header: header
   )
 
@@ -558,6 +588,22 @@ enum NeuralRenderingMatrixWindowBlock {
     precondition(weights.windowOrigin.y.isMultiple(of: 2) && weights.windowOrigin.x.isMultiple(of: 2))
     return dispatch(downKernel, leading: [input, projection.asType(.float16)], weights: weights,
       height: height, width: width, publish: false, outputShapes: [[1, height / 2, width / 2, 64]])[0]
+  }
+
+  /// `MLXDLSS_MATRIX_UPSAMPLE=0` keeps the merge before the last upsample block as a separate pass.
+  nonisolated(unsafe) static var fusesUpsample: Bool =
+    ProcessInfo.processInfo.environment["MLXDLSS_MATRIX_UPSAMPLE"] != "0"
+
+  /// The last upsample block (66) from the projected decoder output `low`
+  /// (`[1, h, w, 32]`, nearest-upsampled) and the `[1, H, W, 32]` skip: the
+  /// published merge `E4M3(up(low) + skip · skipScale)` and the block.
+  static func applyUpsampled(low: MLXArray, skip: MLXArray, skipScale: MLXArray, weights: Weights, publish: Bool) -> MLXArray {
+    precondition(low.dtype == .float16 && skip.dtype == .float16 && skip.shape[3] == channels && low.shape[3] == channels)
+    let height = skip.shape[1], width = skip.shape[2]
+    precondition(low.shape[1] * 2 >= height && low.shape[2] * 2 >= width && skip.shape[0] == 1 && low.shape[0] == 1)
+    return dispatch(upKernel, leading: [low, skip, skipScale.asType(.float16)], weights: weights,
+      height: height, width: width, extraParameters: [UInt32(low.shape[2])], publish: publish,
+      outputShapes: [skip.shape])[0]
   }
 
   /// Block 70 and the output head from the decoder output `low` (`[1, h, w, 32]`,

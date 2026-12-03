@@ -197,7 +197,7 @@ struct NeuralRenderingWindowBlock {
   private let fusesOutputResidual: Bool
   /// Single-kernel path (32 channels, one head) with the publication folded in.
   private let fusedBody: ((MLXArray, Bool) -> MLXArray)?
-  private let publishesOutput: Bool
+  let publishesOutput: Bool
   /// The weights of a single-head 32-channel block, for the matrix-unit kernels
   /// that take over the passes around the first and last block.
   let matrixWeights: NeuralRenderingMatrixWindowBlock.Weights?
@@ -983,6 +983,14 @@ struct NeuralRenderingUpsampleBlock {
 
   func callAsFunction(_ input: MLXArray, skip: MLXArray) -> MLXArray {
     let projected = matmul(input, projectionWeight)
+    if NeuralRenderingMatrixWindowBlock.isEnabled, NeuralRenderingMatrixWindowBlock.isSupported,
+      NeuralRenderingMatrixWindowBlock.fusesUpsample, let matrixWeights = windowBlock.matrixWeights,
+      NeuralRenderingFusedGlue.canMerge(low: projected, skip: skip), skip.shape[3] == 32
+    {
+      // The published merge and the 32-channel block in one kernel.
+      return NeuralRenderingMatrixWindowBlock.applyUpsampled(
+        low: projected, skip: skip, skipScale: skipSine, weights: matrixWeights, publish: windowBlock.publishesOutput)
+    }
     // The fused upsample kernels read the merged tensor as E4M3 (vendor
     // decoder captures: blocks 48/56/62 move from 0.037-0.041 to 0.019-0.022).
     if NeuralRenderingFusedGlue.canMerge(low: projected, skip: skip) {

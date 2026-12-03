@@ -109,6 +109,16 @@ final class NeuralRenderingMatrixKernelTests: XCTestCase {
       // The projection's float sums may round the other way than MLX's GEMM on a rare value.
       XCTAssertGreaterThan(difference(fused, separate).equal, 0.99, "downsample \(height)x\(width)")
     }
+    // Block 66: published merge and block against the same steps one by one.
+    for (height, width, origin) in [(16, 24, NeuralRenderingWindowOrigin.zero), (21, 13, NeuralRenderingWindowOrigin(y: 0, x: -4))] {
+      let up = weights(origin)
+      let low = normal([1, (height + 1) / 2, (width + 1) / 2, 32], scale: 0.5), skip = normal([1, height, width, 32], scale: 0.5)
+      let sine = MLXRandom.uniform(low: 0.3, high: 0.9, [32]).asType(.float16)
+      let merged = NeuralRenderingFusedGlue.upsampleMerge(low: low, skip: skip, lowScale: nil, skipScale: sine, publish: true)
+      let separate = NeuralRenderingMatrixWindowBlock.apply(merged, weights: up, publish: true)
+      let fused = NeuralRenderingMatrixWindowBlock.applyUpsampled(low: low, skip: skip, skipScale: sine, weights: up, publish: true)
+      XCTAssertGreaterThan(difference(fused, separate).equal, 0.999, "upsample \(height)x\(width)")
+    }
     // Block 70: merge, block and head against the same steps one by one.
     for (height, width, origin) in [(16, 24, NeuralRenderingWindowOrigin.zero), (22, 14, NeuralRenderingWindowOrigin(y: -4, x: -4))] {
       let post = weights(origin)
