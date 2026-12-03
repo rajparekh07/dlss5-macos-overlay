@@ -41,18 +41,20 @@ enum NeuralRenderingMatrixWindowBlock {
       typedef tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> window_matrix;
       typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> weight_matrix;
 
-      // 32 KB of threadgroup memory, in halfs:
+      // 24 KB of threadgroup memory, in halfs:
       //   X 0..2048       window input 64×32; later the softmax reciprocals
       //   F 2048..4096    feed-forward output 64×32
-      //   H 4096..12288   hidden 64×128; later q|k|v 64×96 (P) and attended 64×32 (A)
-      //   S 12288..16384  scores, then probabilities, 64×64
-      threadgroup half4 arena4[4096];
+      //   H 4096..12288   hidden 64×128; later q|k|v 64×96 (P, row stride 96) and
+      //                   attended 64×32 (A); the scores, then probabilities, take
+      //                   the q|k columns of P (S, 64×64 at row stride 96) once
+      //                   q·kᵀ is in registers
+      threadgroup half4 arena4[3072];
       threadgroup half* X = (threadgroup half*)arena4;
       threadgroup half* F = X + 2048;
       threadgroup half* H = X + 4096;
       threadgroup half* P = H;
       threadgroup half* A = H + 6144;
-      threadgroup half* S = X + 12288;
+      threadgroup half* S = H;
       const uint tid = thread_position_in_threadgroup.x;
 
       const uint height = params[0];
@@ -138,13 +140,17 @@ enum NeuralRenderingMatrixWindowBlock {
         projected.store(store);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      // Vendor cosine normalisation of q (scaled) and k: one thread per token sums
-      // the norm in the recovered order, then all lanes normalise and publish.
-      if (tid < 64) {
-        for (uint part = 0; part < 2; ++part) {
-          threadgroup half* vec = P + tid * 96 + part * 32;
+      // Vendor cosine normalisation of q (scaled) and k: one thread per (token,
+      // part) sums the norm in the recovered order, then all lanes normalise and publish.
+      {
+        {
+          const uint part = tid / 64, token = tid % 64;
+          threadgroup half4* vec4 = (threadgroup half4*)(P + token * 96 + part * 32);
           half value[32];
-          for (uint c = 0; c < 32; ++c) { value[c] = vec[c]; }
+          for (uint c = 0; c < 8; ++c) {
+            half4 v = vec4[c];
+            value[c * 4] = v.x; value[c * 4 + 1] = v.y; value[c * 4 + 2] = v.z; value[c * 4 + 3] = v.w;
+          }
           half partial[4][2];
           for (uint l = 0; l < 4; ++l) {
             for (uint parity = 0; parity < 2; ++parity) {
@@ -163,7 +169,7 @@ enum NeuralRenderingMatrixWindowBlock {
             for (uint parity = 0; parity < 2; ++parity) { xorOne[l][parity] = xorTwo[l][parity] + xorTwo[l ^ 1][parity]; }
           }
           half norm = max(xorOne[0][0] + xorOne[0][1], half(0.00006198883056640625));
-          X[part * 64 + tid] = half(metal::fast::rsqrt(float(norm)));
+          X[part * 64 + token] = half(metal::fast::rsqrt(float(norm)));
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -188,7 +194,8 @@ enum NeuralRenderingMatrixWindowBlock {
         auto scores = product.get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
         for (ushort i = 0; i < scores.get_capacity(); ++i) { scores[i] = 0.0h; }
         product.run(left, right, scores);
-        window_matrix store(S, dextents<int32_t, 2>(64, 64));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        window_matrix store(S, dextents<int32_t, 2>(64, 64), strides);
         scores.store(store);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -196,7 +203,8 @@ enum NeuralRenderingMatrixWindowBlock {
       // row in the recovered sequential order by one thread; E4M3 probabilities
       // by all lanes.
       for (uint i = tid; i < 1024; i += 128) {
-        half4 scores = S4[i] + attentionBias4[i];
+        threadgroup half4* at = S4 + (i / 16) * 24 + i % 16;
+        half4 scores = *at + attentionBias4[i];
         half4 weights;
         for (uint q = 0; q < 2; ++q) {
           half2 score = q == 0 ? scores.xy : scores.zw;
@@ -208,19 +216,22 @@ enum NeuralRenderingMatrixWindowBlock {
           half2 weight = as_type<half2>(ushort2(ushort(transformed), ushort(transformed >> 16)));
           if (q == 0) { weights.xy = weight; } else { weights.zw = weight; }
         }
-        S4[i] = weights;
+        *at = weights;
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (tid < 64) {
-        threadgroup half* row = S + tid * 64;
+        threadgroup half4* row = S4 + tid * 24;
         half total = 0.0h;
-        for (uint j = 0; j < 64; ++j) { total += row[j]; }
+        for (uint j = 0; j < 16; ++j) {
+          half4 w = row[j];
+          total += w.x; total += w.y; total += w.z; total += w.w;
+        }
         X[tid] = half(1.0f / float(total));
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint i = tid; i < 1024; i += 128) {
-        half4 probability = S4[i] * X[i / 16];
-        S4[i] = mlxdlss_e4m3_unit(probability);
+        threadgroup half4* at = S4 + (i / 16) * 24 + i % 16;
+        *at = mlxdlss_e4m3_unit(*at * X[i / 16]);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -229,7 +240,7 @@ enum NeuralRenderingMatrixWindowBlock {
         constexpr auto descriptor = matmul2d_descriptor(64, 32, 64);
         matmul2d<descriptor, metal::execution_simdgroups<4>> product;
         const array<int32_t, 2> strides = {1, 96};
-        window_matrix left(S, dextents<int32_t, 2>(64, 64));
+        window_matrix left(S, dextents<int32_t, 2>(64, 64), strides);
         window_matrix right(P + 64, dextents<int32_t, 2>(32, 64), strides);
         auto attended = product.get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
         for (ushort i = 0; i < attended.get_capacity(); ++i) { attended[i] = 0.0h; }
