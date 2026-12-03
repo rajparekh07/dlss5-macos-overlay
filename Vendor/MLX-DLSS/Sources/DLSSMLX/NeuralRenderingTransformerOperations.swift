@@ -1385,6 +1385,15 @@ struct NeuralRenderingDownsampleBlock {
     // output, publish the pooled tensor as E4M3, project it with QMMA and
     // publish again (vendor transition captures: 0.010-0.021 versus
     // 0.026-0.031 for pool-then-project on the published tensor).
+    if NeuralRenderingMatrixWindowBlock.isEnabled, NeuralRenderingMatrixWindowBlock.isSupported,
+      NeuralRenderingMatrixWindowBlock.fusesDownsample, NeuralRenderingFusedGlue.enabled, !padsForSplitTransition,
+      let matrixWeights = windowBlock.matrixWeights, weight.shape == [32, 64], input.ndim == 4,
+      input.shape[0] == 1, input.dtype == .float16, input.shape[1].isMultiple(of: 2), input.shape[2].isMultiple(of: 2),
+      matrixWeights.windowOrigin.y.isMultiple(of: 2), matrixWeights.windowOrigin.x.isMultiple(of: 2)
+    {
+      // The 32-channel block, pool, publication, projection and publication in one kernel.
+      return NeuralRenderingMatrixWindowBlock.applyDownsample(input, weights: matrixWeights, projection: weight)
+    }
     let transformed = windowBlock.unpublished(input)
     let downsampleInput =
       padsForSplitTransition

@@ -96,6 +96,19 @@ final class NeuralRenderingMatrixKernelTests: XCTestCase {
       XCTAssertGreaterThan(difference(fused.full, separate.full).equal, 0.999, "full \(height)x\(width)")
       XCTAssertGreaterThan(difference(fused.pooled, separate.pooled).equal, 0.999, "pooled \(height)x\(width)")
     }
+    // Block 4: block, pool, publication, projection and publication against the same steps one by one.
+    for (height, width, origin) in [(16, 24, NeuralRenderingWindowOrigin.zero), (22, 14, NeuralRenderingWindowOrigin(y: -4, x: 0)),
+      (18, 20, NeuralRenderingWindowOrigin(y: -4, x: -4))] {
+      let down = weights(origin)
+      let input = normal([1, height, width, 32], scale: 0.5), projection = normal([32, 64], scale: 0.2)
+      let block = NeuralRenderingMatrixWindowBlock.apply(input, weights: down, publish: false)
+      let pooled = NeuralRenderingFusedGlue.publishAndPool(block, emitFull: false).pooled
+      let separate = NeuralRenderingTransformerOperations.e4m3RoundTrip(matmul(pooled, projection))
+      let fused = NeuralRenderingMatrixWindowBlock.applyDownsample(input, weights: down, projection: projection)
+      XCTAssertEqual(fused.shape, separate.shape)
+      // The projection's float sums may round the other way than MLX's GEMM on a rare value.
+      XCTAssertGreaterThan(difference(fused, separate).equal, 0.99, "downsample \(height)x\(width)")
+    }
     // Block 70: merge, block and head against the same steps one by one.
     for (height, width, origin) in [(16, 24, NeuralRenderingWindowOrigin.zero), (22, 14, NeuralRenderingWindowOrigin(y: -4, x: -4))] {
       let post = weights(origin)

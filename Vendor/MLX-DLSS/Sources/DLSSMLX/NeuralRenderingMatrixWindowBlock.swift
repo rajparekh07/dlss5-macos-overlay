@@ -351,6 +351,45 @@ enum NeuralRenderingMatrixWindowBlock {
       }
       """#
 
+  // Block 4 (the first downsample transition): the 2×2 average pool of the
+  // unpublished output (half sums in row-major order, like the pool kernel),
+  // published, projected to 64 channels and published again.
+  private static let downSinkSource = #"""
+      device half4* output4 = (device half4*)output;
+      for (uint i = tid; i < 512; i += 128) { X4[i] = X4[i] + F4[i] * attentionCosine4[i % 8]; }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      {
+        // 16 pooled pixels of 8 half4 each: one per thread, into F (16×32).
+        const uint group = tid / 8, piece = tid % 8;
+        const uint first = (group / 4) * 16 + (group % 4) * 2;
+        half4 sum = X4[first * 8 + piece];
+        sum = sum + X4[(first + 1) * 8 + piece];
+        sum = sum + X4[(first + 8) * 8 + piece];
+        sum = sum + X4[(first + 9) * 8 + piece];
+        F4[group * 8 + piece] = mlxdlss_e4m3_half(sum * half4(0.25h));
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      {
+        constexpr auto descriptor = matmul2d_descriptor(16, 64, 32);
+        matmul2d<descriptor, metal::execution_simdgroups<4>> product;
+        window_matrix left(F, dextents<int32_t, 2>(32, 16));
+        weight_matrix right((device half*)downWeight, dextents<int32_t, 2>(64, 32));
+        auto projected = product.get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
+        for (ushort i = 0; i < projected.get_capacity(); ++i) { projected[i] = 0.0h; }
+        product.run(left, right, projected);
+        for (ushort i = 0; i < projected.get_capacity(); ++i) { projected[i] = mlxdlss_e4m3_half(projected[i]); }
+        window_matrix store(P, dextents<int32_t, 2>(64, 16));
+        projected.store(store);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = tid; i < 256; i += 128) {
+        const uint group = i / 16, c4 = i % 16;
+        const int y = rowY0 + int(group / 4) * 2, x = colX0 + int(group % 4) * 2;
+        if (y < 0 || y >= int(height) || x < 0 || x >= int(width)) { continue; }
+        output4[((uint(y) / 2) * (width / 2) + uint(x) / 2) * 16 + c4] = P4[i];
+      }
+      """#
+
   // Block 70: the tokens are the decoder output, nearest-upsampled and scaled,
   // plus the scaled full-resolution skip.
   private static let postGatherSource = #"""
@@ -418,6 +457,14 @@ enum NeuralRenderingMatrixWindowBlock {
     inputNames: ["features", "adapter"] + blockInputs,
     outputNames: ["full", "pooled"],
     source: preludeSource + stemGatherSource + coreSource + stemSinkSource,
+    header: header
+  )
+
+  private static let downKernel = MLXFast.metalKernel(
+    name: "mlxdlss_matrix_window_block_down",
+    inputNames: ["input", "downWeight"] + blockInputs,
+    outputNames: ["output"],
+    source: preludeSource + gatherSource + coreSource + downSinkSource,
     header: header
   )
 
@@ -493,6 +540,24 @@ enum NeuralRenderingMatrixWindowBlock {
       height: height, width: width, publish: false,
       outputShapes: [[1, height, width, channels], [1, height / 2, width / 2, channels]])
     return (outputs[0], outputs[1])
+  }
+
+  /// `MLXDLSS_MATRIX_DOWNSAMPLE=0` keeps the pool and projection after the first
+  /// downsample block as separate passes.
+  nonisolated(unsafe) static var fusesDownsample: Bool =
+    ProcessInfo.processInfo.environment["MLXDLSS_MATRIX_DOWNSAMPLE"] != "0"
+
+  /// The first downsample transition (block 4) from its `[1, H, W, 32]` input:
+  /// the block, the 2×2 average pool of its unpublished output, the E4M3
+  /// publication, the `[32, 64]` projection and the second publication,
+  /// `[1, H/2, W/2, 64]`. H and W must be even and the window origin even.
+  static func applyDownsample(_ input: MLXArray, weights: Weights, projection: MLXArray) -> MLXArray {
+    precondition(input.ndim == 4 && input.shape[0] == 1 && input.shape[3] == channels && input.dtype == .float16)
+    let height = input.shape[1], width = input.shape[2]
+    precondition(height.isMultiple(of: 2) && width.isMultiple(of: 2) && projection.shape == [32, 64])
+    precondition(weights.windowOrigin.y.isMultiple(of: 2) && weights.windowOrigin.x.isMultiple(of: 2))
+    return dispatch(downKernel, leading: [input, projection.asType(.float16)], weights: weights,
+      height: height, width: width, publish: false, outputShapes: [[1, height / 2, width / 2, 64]])[0]
   }
 
   /// Block 70 and the output head from the decoder output `low` (`[1, h, w, 32]`,
