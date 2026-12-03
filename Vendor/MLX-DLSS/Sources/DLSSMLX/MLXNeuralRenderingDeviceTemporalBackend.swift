@@ -1,3 +1,4 @@
+// Modified for the macOS overlay to pack padded input features in one GPU pass.
 import Foundation
 import MLX
 import DLSSCore
@@ -289,50 +290,40 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
       )
       let features: MLXArray
       let networkFeatures: MLXArray
-      if Self.deviceFeaturesEnabled, let history, geometry.isIdentity {
-        // Base features and the reprojected history in one kernel; nothing but the
-        // colour, motion and depth crosses the host boundary.
-        features = temporalProcessor(
-          color: colorArray,
-          controlMask: controlMaskArray,
-          noiseFrameIndex: noiseFrameIndex,
-          history: history,
-          historyTransform: historyTransform,
-          motion: motionArray,
-          motionTransform: motionTransform,
-          depth: depthArray,
-          depthInverted: depthInverted,
-          depthGuideMode: .observedZeroDescriptor,
-          historyConfidence: confidenceArray,
-          featureControls: featureControls
-        )
-        networkFeatures = features
-      } else {
-        let networkBaseFeatures: MLXArray
-        if Self.deviceFeaturesEnabled {
-          // The base features at the network extent from the colour gathered onto it
-          // (the noise is a function of the network pixel, as in the CPU preprocessor).
-          let extendedColor = geometry.isIdentity ? colorArray : extendColor(colorArray, geometry: geometry)
-          let extendedMask = controlMaskArray.map { geometry.isIdentity ? $0 : extendColor($0, geometry: geometry) }
-          networkBaseFeatures = baseFeatureProcessor(
-            color: extendedColor,
-            controlMask: extendedMask,
+      if Self.deviceFeaturesEnabled {
+        if let history {
+          features = temporalProcessor(
+            color: colorArray,
+            controlMask: controlMaskArray,
             noiseFrameIndex: noiseFrameIndex,
+            history: history,
+            historyTransform: historyTransform,
+            motion: motionArray,
+            motionTransform: motionTransform,
+            depth: depthArray,
+            depthInverted: depthInverted,
+            depthGuideMode: .observedZeroDescriptor,
+            historyConfidence: confidenceArray,
             featureControls: featureControls
           )
         } else {
-          let baseFeatureTensor = try NeuralRenderingFirstFramePreprocessor.makeFeatureTensor(
-            from: try hostTensor(colorArray, shape: colorArray.shape),
-            noiseFrameIndex: noiseFrameIndex,
-            geometry: geometry,
-            normalizedStyle: featureControls.normalizedStyle,
-            localToneStrength: featureControls.localToneStrength,
-            localStructureStrength: featureControls.localStructureStrength,
-            automaticMask: featureControls.automaticMask,
-            controlMask: try controlMaskArray.map { try hostTensor($0, shape: $0.shape) }
-          )
-          networkBaseFeatures = array(baseFeatureTensor)
+          features = baseFeatureProcessor(color: colorArray, controlMask: controlMaskArray,
+            noiseFrameIndex: noiseFrameIndex, featureControls: featureControls)
         }
+        networkFeatures = geometry.isIdentity ? features : Self.packPaddedFeatures(
+          features, geometry: geometry, noiseFrameIndex: noiseFrameIndex, dtype: computePrecision.mlxDataType)
+      } else {
+        let baseFeatureTensor = try NeuralRenderingFirstFramePreprocessor.makeFeatureTensor(
+          from: try hostTensor(colorArray, shape: colorArray.shape),
+          noiseFrameIndex: noiseFrameIndex,
+          geometry: geometry,
+          normalizedStyle: featureControls.normalizedStyle,
+          localToneStrength: featureControls.localToneStrength,
+          localStructureStrength: featureControls.localStructureStrength,
+          automaticMask: featureControls.automaticMask,
+          controlMask: try controlMaskArray.map { try hostTensor($0, shape: $0.shape) }
+        )
+        let networkBaseFeatures = array(baseFeatureTensor)
         let logicalBaseFeatures =
           geometry.isIdentity
           ? networkBaseFeatures
@@ -516,11 +507,36 @@ public actor MLXNeuralRenderingDeviceTemporalBackend: NeuralRenderBackend {
     )
   }
 
-  /// A logical `[1, H, W, C]` array gathered onto the network extent (reflect-then-clamp rows and columns).
-  private func extendColor(_ array: MLXArray, geometry: NeuralRenderingNetworkGeometry) -> MLXArray {
-    let indices = extensionIndices(for: geometry)
-    return array.take(indices.rows, axis: 1).take(indices.columns, axis: 2)
+  // The network reads reflected border features, except for noise, which is tied
+  // to the destination pixel. Pack directly into the model's compute precision.
+  static func packPaddedFeatures(
+    _ features: MLXArray, geometry: NeuralRenderingNetworkGeometry, noiseFrameIndex: UInt32, dtype: DType
+  ) -> MLXArray {
+    paddedDeviceFeatures(
+      [features, NeuralRenderingKernelParameters.array([
+        noiseFrameIndex, UInt32(geometry.networkWidth), UInt32(geometry.networkHeight)
+      ])],
+      grid: (geometry.networkWidth, geometry.networkHeight, 1), threadGroup: (8, 8, 1),
+      outputShapes: [[1, geometry.networkHeight, geometry.networkWidth, 16]], outputDTypes: [dtype]
+    )[0]
   }
+
+  private static let paddedDeviceFeatures = MLXFast.metalKernel(
+    name: "mlxdlss_pad_device_features", inputNames: ["features", "params"],
+    outputNames: ["output"], source: #"""
+      int x = int(thread_position_in_grid.x), y = int(thread_position_in_grid.y);
+      if (uint(x) >= params[1] || uint(y) >= params[2]) { return; }
+      int h = features_shape[1], w = features_shape[2];
+      int sx = x < w ? x : max(0, 2 * w - 2 - x);
+      int sy = y < h ? y : max(0, 2 * h - 2 - y);
+      uint src = (sy * w + sx) * 16;
+      uint dst = (y * params[1] + x) * 16;
+      for (uint c = 0; c < 16; ++c) { output[dst + c] = features[src + c]; }
+      if (x >= w || y >= h) {
+        float3 noise = mlxdlssNoise(x, y, params[0]);
+        output[dst] = noise.x; output[dst + 1] = noise.y; output[dst + 2] = noise.z;
+      }
+      """#, header: MLXFirstFrameFeatureProcessor.header)
 
   private func extensionIndices(
     for geometry: NeuralRenderingNetworkGeometry
@@ -809,26 +825,7 @@ final class MLXFirstFrameFeatureProcessor: @unchecked Sendable {
       return mlxdlssHalf(centered * 0.125f);
     }
 
-    template <typename ColorPointer, typename ControlMaskPointer>
-    METAL_FUNC void mlxdlssWriteFirstFrameFeatures(
-      device float* output,
-      ColorPointer color,
-      ControlMaskPointer controlMask,
-      uint frameIndex,
-      uint x,
-      uint y,
-      uint width,
-      float normalizedStyle,
-      float localToneStrength,
-      float localStructureStrength,
-      float skinStructureStrength,
-      float automaticMaskStructureStrength,
-      bool hasAutomaticMask,
-      bool hasControlMask
-    ) {
-      uint pixel = y * width + x;
-      uint colorOffset = pixel * 3;
-      uint featureOffset = pixel * 16;
+    METAL_FUNC float3 mlxdlssNoise(uint x, uint y, uint frameIndex) {
       uint seed = y * 0xd8163841u;
       seed ^= x * 0x8da6b343u;
       seed ^= frameIndex * 0x9e3779b9u;
@@ -853,9 +850,35 @@ final class MLXFirstFrameFeatureProcessor: @unchecked Sendable {
       float tau = 6.2831854820251465f;
       float angleA = tau * angleAUniform;
       float angleB = tau * angleBUniform;
-      output[featureOffset] = mlxdlssHalf(radiusB * mlxdlssCos(angleA));
-      output[featureOffset + 1] = mlxdlssHalf(radiusB * mlxdlssSin(angleA));
-      output[featureOffset + 2] = mlxdlssHalf(radiusA * mlxdlssCos(angleB));
+      return float3(mlxdlssHalf(radiusB * mlxdlssCos(angleA)),
+                    mlxdlssHalf(radiusB * mlxdlssSin(angleA)),
+                    mlxdlssHalf(radiusA * mlxdlssCos(angleB)));
+    }
+
+    template <typename ColorPointer, typename ControlMaskPointer>
+    METAL_FUNC void mlxdlssWriteFirstFrameFeatures(
+      device float* output,
+      ColorPointer color,
+      ControlMaskPointer controlMask,
+      uint frameIndex,
+      uint x,
+      uint y,
+      uint width,
+      float normalizedStyle,
+      float localToneStrength,
+      float localStructureStrength,
+      float skinStructureStrength,
+      float automaticMaskStructureStrength,
+      bool hasAutomaticMask,
+      bool hasControlMask
+    ) {
+      uint pixel = y * width + x;
+      uint colorOffset = pixel * 3;
+      uint featureOffset = pixel * 16;
+      float3 noise = mlxdlssNoise(x, y, frameIndex);
+      output[featureOffset] = noise.x;
+      output[featureOffset + 1] = noise.y;
+      output[featureOffset + 2] = noise.z;
       output[featureOffset + 3] = 1.0f;
 
       float red = mlxdlssScaledColor(color[colorOffset]);

@@ -23,6 +23,10 @@ enum Diagnostics {
             try await VideoDiagnostics.run(directory: directory, model: modelURL().path)
             return
         }
+        if CommandLine.arguments.contains("--smooth-test") {
+            try await SmoothDiagnostics.run(directory: directory, model: modelURL())
+            return
+        }
         if let input = argument("--process-video") {
             guard let output = argument("--video-output") else {
                 throw PortError.message("--process-video requires --video-output FILE.")
@@ -91,7 +95,12 @@ enum Diagnostics {
             return
         }
         let surfaces = try MetalFrames()
-        let size = FrameSize(960, 540)
+        // `--source-size 1920x1080` measures a full-HD capture; the default stays small and quick.
+        let extent = (argument("--source-size") ?? "960x540").split(separator: "x").compactMap { Int($0) }
+        guard extent.count == 2, extent[0] >= 320, extent[1] >= 180, extent[0] <= 7680, extent[1] <= 4320 else {
+            throw PortError.message("--source-size expects WIDTHxHEIGHT, for example 1920x1080.")
+        }
+        let size = FrameSize(extent[0] / 2 * 2, extent[1] / 2 * 2)
         let input = try makePattern(surfaces, size: size, phase: 0)
         let small = try await surfaces.resize(input, to: FrameSize(512, 288))
         let identity = try await surfaces.composite(original: input, input: small.buffer, processed: small.buffer, split: 0)
@@ -127,13 +136,20 @@ enum Diagnostics {
         try await engine.loadModel(modelURL())
         settings.neuralEnabled = true
         settings.temporal = !CommandLine.arguments.contains("--no-temporal")
+        settings.matrixUnits = !CommandLine.arguments.contains("--reference-kernels")
         settings.processingLongEdge = Int(argument("--width") ?? "512") ?? 512
         let warmup = max(1, Int(argument("--warmup") ?? "6") ?? 6)
         let frames = max(warmup + 3, Int(argument("--frames") ?? "24") ?? 24)
         var measurements = [Double]()
         var last: RenderedFrame?
         var firstError = 0.0
+        let stepped = CommandLine.arguments.contains("--step")
         for i in 0..<frames {
+            if stepped {
+                // Paired benchmarks alternate two builds frame by frame: wait for a line on stdin.
+                print("READY \(i)"); fflush(stdout)
+                guard readLine() != nil else { throw PortError.message("Benchmark input closed.") }
+            }
             let moving = try makePattern(surfaces, size: size, phase: i * 2)
             let result = try await engine.process(CapturedFrame(pixels: moving, capturedAt: ProcessInfo.processInfo.systemUptime), settings: settings)
             if i == 0 { firstError = difference(moving, result.pixels) }
@@ -144,19 +160,40 @@ enum Diagnostics {
         }
         guard firstError.isFinite, firstError > 0.00001, let last, last.neural else { throw PortError.message("Model produced no measurable effect") }
         try ImageExport.writePNG(last.pixels, to: directory.appendingPathComponent("processed.png"))
+        if settings.temporal && CommandLine.arguments.contains("--self-test") {
+            try await checkCaptureGap(engine: engine, settings: settings, first: input,
+                                      second: makePattern(surfaces, size: size, phase: 8))
+        }
         settings.split = 1
         let allOriginal = try await engine.process(CapturedFrame(pixels: input, capturedAt: ProcessInfo.processInfo.systemUptime), settings: settings)
         guard difference(input, allOriginal.pixels) <= 1.0 / 255 else { throw PortError.message("Before/after split=1 altered original pixels") }
         let average = measurements.reduce(0, +) / Double(measurements.count)
         let report: [String: Any] = ["gpu": surfaces.device.name, "processingWidth": settings.processingLongEdge,
             "temporal": settings.temporal, "frames": frames, "warmupFrames": warmup,
-            "source": "synthetic 960x540 translating pattern",
+            "source": "synthetic \(size.width)x\(size.height) translating pattern",
             "warmAverageMilliseconds": average, "warmProcessingFPS": 1000 / average,
             "firstFrameMAE": firstError, "identityMAE": identityError,
             "notes": "Includes downscale, optical flow, MLX NR and native composite; excludes capture and display. No NVIDIA parity assertion."]
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             .write(to: directory.appendingPathComponent("benchmark.json"))
         print("PASS real MLX/Metal inference: \(String(format: "%.2f", 1000 / average)) FPS, MAE from input \(firstError)")
+    }
+
+    private static func checkCaptureGap(engine: RenderEngine, settings: RenderSettings,
+                                        first: CVPixelBuffer, second: CVPixelBuffer) async throws {
+        func renderPair(at start: Double) async throws -> (CVPixelBuffer, CVPixelBuffer) {
+            let a = try await engine.process(CapturedFrame(pixels: first, capturedAt: start), settings: settings)
+            let b = try await engine.process(CapturedFrame(pixels: second, capturedAt: start + 1.0 / 30), settings: settings)
+            return (a.pixels, b.pixels)
+        }
+        await engine.invalidateHistory()
+        let start = ProcessInfo.processInfo.systemUptime - 2
+        let fresh = try await renderPair(at: start)
+        let resumed = try await renderPair(at: start + 1)
+        guard difference(fresh.0, resumed.0) < 0.0001, difference(fresh.1, resumed.1) < 0.0001 else {
+            throw PortError.message("Temporal output after a capture gap differs from a fresh sequence")
+        }
+        print("PASS first and second frames after a capture gap match a fresh temporal sequence")
     }
 
     static func makeAudio(at timestamp: Double) throws -> CMSampleBuffer {

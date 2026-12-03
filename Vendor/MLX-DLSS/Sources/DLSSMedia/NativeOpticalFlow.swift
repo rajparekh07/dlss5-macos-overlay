@@ -1,3 +1,4 @@
+// Modified for the macOS overlay to reset frame history within an existing flow session.
 import CoreMedia
 import CoreVideo
 import DLSSMLX
@@ -50,12 +51,17 @@ public actor NativeOpticalFlow {
     backend = selected.rawValue
   }
 
-  public func prepare(_ frame: MLXVideoFrame, index: Int, sceneCutThreshold: Float) async throws -> MLXVideoMotion? {
+  public func prepare(_ frame: MLXVideoFrame, index: Int, sceneCutThreshold: Float,
+                      startsNewSequence: Bool = false) async throws -> MLXVideoMotion? {
     guard !inFlight else { throw MLXMediaError("Optical flow frames must be submitted sequentially") }
     guard frame.width == width, frame.height == height else { throw MLXMediaError("Optical flow frame size changed") }
     guard mode != .zero else { return nil }
     inFlight = true
     defer { inFlight = false }
+    if startsNewSequence {
+      previous = nil
+      randomAccess = true
+    }
     let fullSize = try await halfWriter.write(frame)
     let pixels = mode == .videoToolbox
       ? try await imageIO.resize(fullSize, width: workingWidth, height: workingHeight) : fullSize

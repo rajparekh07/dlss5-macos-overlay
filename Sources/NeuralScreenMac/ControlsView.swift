@@ -1,4 +1,5 @@
 import SwiftUI
+import DLSSMLX
 import AppKit
 
 enum WorkspaceMode: String { case live, video }
@@ -72,7 +73,13 @@ struct LiveControlsView: View {
               VStack(alignment: .leading, spacing: 12) {
                     Toggle("Overlay On / Off", isOn: $model.overlayEnabled).disabled(!model.running)
                         .help("Show the processed image over the game. Turn off to keep only the panel preview.")
-                    Text("Clicks pass through the overlay. ⌥⌘0 stops processing. ⌥⌘1 toggles the overlay.")
+                    if MLXMatrixUnits.isSupported {
+                        Toggle("Matrix Units", isOn: $model.settings.matrixUnits)
+                            .help("Run part of the network on this Mac's GPU matrix units. Faster; the result differs from the reference kernels by rounding only. Video export always uses the reference kernels.")
+                    }
+                    Toggle("Smooth Motion", isOn: $model.settings.smoothMotion)
+                        .help("Show every captured frame at once and carry the latest neural frame along the scene motion until the network finishes the next one. Fast or newly revealed areas keep only its tone until then.")
+                    Text("Smooth Motion displays at the capture rate; the network refreshes behind it. Clicks pass through the overlay. ⌥⌘0 stops processing. ⌥⌘1 toggles the overlay.")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button(model.running ? "Stop" : "Start", systemImage: model.running ? "stop.fill" : "play.fill") {
@@ -85,9 +92,16 @@ struct LiveControlsView: View {
             Divider()
             VStack(spacing: 0) {
                 HStack(spacing: 25) {
-                    metric("PROCESSING", value: String(format: "%.1f FPS", model.fps))
-                    metric("FRAME", value: String(format: "%.0f ms", model.frame?.milliseconds ?? 0))
-                    metric("LATENCY", value: String(format: "%.0f ms", model.latency))
+                    if let smooth = model.smooth {
+                        metric("DISPLAY", value: String(format: "%.1f FPS", model.fps))
+                        metric("NEURAL", value: String(format: "%.1f FPS · %.0f ms", smooth.neuralFPS, smooth.neuralMilliseconds))
+                        metric("FRAME", value: String(format: "%.0f ms", model.frame?.milliseconds ?? 0))
+                        metric("LATENCY", value: String(format: "%.0f ms", model.latency))
+                    } else {
+                        metric("PROCESSING", value: String(format: "%.1f FPS", model.fps))
+                        metric("FRAME", value: String(format: "%.0f ms", model.frame?.milliseconds ?? 0))
+                        metric("LATENCY", value: String(format: "%.0f ms", model.latency))
+                    }
                     Spacer()
                     Circle().fill(model.running ? Color.mint : Color.gray).frame(width: 8, height: 8)
                 }.padding(22)

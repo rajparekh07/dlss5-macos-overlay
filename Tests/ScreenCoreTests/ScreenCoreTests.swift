@@ -25,6 +25,23 @@ final class ScreenCoreTests: XCTestCase {
         for await frame in frames.stream { received.append(frame) }
         XCTAssertEqual(received, [999]); XCTAssertEqual(frames.dropped, 999)
     }
+    func testSettingsSavedByEarlierBuildsKeepTheirValues() throws {
+        let legacy = #"{"profile":"natural","neuralEnabled":true,"processingLongEdge":1920,"structure":0.7,"temporal":true,"captureFPS":30,"tone":0.7,"split":0,"intensity":1}"#
+        let settings = try JSONDecoder().decode(RenderSettings.self, from: Data(legacy.utf8))
+        XCTAssertEqual(settings.processingLongEdge, 1920); XCTAssertEqual(settings.captureFPS, 30)
+        XCTAssertTrue(settings.temporal); XCTAssertEqual(settings.tone, 0.7)
+        XCTAssertFalse(settings.smoothMotion)
+        XCTAssertTrue(settings.matrixUnits)
+        var smooth = settings; smooth.smoothMotion = true
+        let restored = try JSONDecoder().decode(RenderSettings.self, from: JSONEncoder().encode(smooth))
+        XCTAssertEqual(restored, smooth)
+    }
+    func testSmoothMotionStartsANewHistory() {
+        var settings = RenderSettings()
+        let first = HistoryBoundary(size: FrameSize(512, 288), settings: settings)
+        settings.smoothMotion = true
+        XCTAssertNotEqual(first, HistoryBoundary(size: FrameSize(512, 288), settings: settings))
+    }
     func testDisplayComparisonDoesNotResetTemporalHistory() {
         var settings = RenderSettings()
         let first = HistoryBoundary(size: FrameSize(512, 288), settings: settings)

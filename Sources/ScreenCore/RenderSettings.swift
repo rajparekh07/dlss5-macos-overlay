@@ -22,7 +22,30 @@ public struct RenderSettings: Codable, Equatable, Sendable {
     public var structure: Float = 1
     public var split: Float = 0
     public var profile = "natural"
+    /// Present every captured frame and reproject the latest neural result onto
+    /// it with optical flow, instead of showing only frames the network finished.
+    public var smoothMotion = false
+    /// Run the network's 32-channel blocks on the GPU's matrix units where the
+    /// Mac has them (M5 and later). Faster; results differ by rounding only.
+    public var matrixUnits = true
     public init() {}
+    /// Settings saved by an earlier build lack newer keys; keep the saved values
+    /// and take defaults for the rest instead of discarding the whole record.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = RenderSettings()
+        neuralEnabled = try values.decodeIfPresent(Bool.self, forKey: .neuralEnabled) ?? defaults.neuralEnabled
+        temporal = try values.decodeIfPresent(Bool.self, forKey: .temporal) ?? defaults.temporal
+        processingLongEdge = try values.decodeIfPresent(Int.self, forKey: .processingLongEdge) ?? defaults.processingLongEdge
+        captureFPS = try values.decodeIfPresent(Int.self, forKey: .captureFPS) ?? defaults.captureFPS
+        intensity = try values.decodeIfPresent(Float.self, forKey: .intensity) ?? defaults.intensity
+        tone = try values.decodeIfPresent(Float.self, forKey: .tone) ?? defaults.tone
+        structure = try values.decodeIfPresent(Float.self, forKey: .structure) ?? defaults.structure
+        split = try values.decodeIfPresent(Float.self, forKey: .split) ?? defaults.split
+        profile = try values.decodeIfPresent(String.self, forKey: .profile) ?? defaults.profile
+        smoothMotion = try values.decodeIfPresent(Bool.self, forKey: .smoothMotion) ?? defaults.smoothMotion
+        matrixUnits = try values.decodeIfPresent(Bool.self, forKey: .matrixUnits) ?? defaults.matrixUnits
+    }
     public mutating func sanitize() {
         processingLongEdge = min(1920, max(320, processingLongEdge))
         captureFPS = min(60, max(5, captureFPS))
@@ -44,9 +67,12 @@ public struct HistoryBoundary: Equatable, Sendable {
     public let structure: Float
     public let intensity: Float
     public let temporal: Bool
+    public let smoothMotion: Bool
+    public let matrixUnits: Bool
     public init(size: FrameSize, settings: RenderSettings) {
         self.size = size; profile = settings.profile; tone = settings.tone
         structure = settings.structure; intensity = settings.intensity; temporal = settings.temporal
+        smoothMotion = settings.smoothMotion; matrixUnits = settings.matrixUnits
     }
 }
 

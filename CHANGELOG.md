@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Smooth Motion: optional Realtime presentation at the capture rate, carrying the latest neural frame along the scene motion between network refreshes.
+- Smooth Motion skips captures that repeat the previous picture, searches motion candidates at the flow working size instead of per output pixel, and hands its tracked motion to the network.
+- Matrix Units: the window blocks run on Metal 4 tensor operations on GPUs with matrix units (M5 and later); a setting restores the reference kernels, which video export always uses.
+- The branched feed-forward projects with one block-diagonal GEMM (bit-identical, faster).
+- Settings saved by earlier builds keep their values when new options are added.
+- Reuse the optical-flow session across capture gaps; pack padded 1080p network inputs in one GPU pass.
+- Diagnostics: `--source-size`, `--step`, `--reference-kernels` and `--smooth-test` (with `--capture-size`, `--duplicates`, `--kernel-compare`, `--fade`).
+
 ## 0.2.2
 
 - Explicitly request Screen Recording permission from Refresh; report unrelated capture errors separately.

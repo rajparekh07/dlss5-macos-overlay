@@ -1,0 +1,127 @@
+// Added for the macOS overlay: the matrix-unit kernels against the kernels they stand in for.
+import Foundation
+import MLX
+import XCTest
+
+@testable import DLSSMLX
+
+final class NeuralRenderingMatrixKernelTests: XCTestCase {
+  private func normal(_ shape: [Int], scale: Float) -> MLXArray {
+    (MLXRandom.normal(shape) * scale).asType(.float16)
+  }
+
+  private func difference(_ a: MLXArray, _ b: MLXArray) -> (mean: Float, equal: Float) {
+    let delta = abs(a.asType(.float32) - b.asType(.float32))
+    return (delta.mean().item(Float.self), (delta .== 0).asType(.float32).mean().item(Float.self))
+  }
+
+  func testWindowBlockMatchesTheSIMDGroupKernelToRounding() throws {
+    try XCTSkipUnless(NeuralRenderingMatrixWindowBlock.isSupported, "needs a GPU with matrix units")
+    MLXRandom.seed(3)
+    let expansion = normal([32, 128], scale: 0.2), projection = normal([128, 32], scale: 0.2)
+    let qkv = normal([32, 96], scale: 0.2), output = normal([32, 32], scale: 0.2)
+    let feedForwardCosine = MLXRandom.uniform(low: 0.5, high: 1.0, [32]).asType(.float16)
+    let attentionCosine = MLXRandom.uniform(low: 0.5, high: 1.0, [32]).asType(.float16)
+    let scale = MLXArray([Float(3)]).asType(.float16), bias = normal([1, 64, 64], scale: 0.3)
+    // Whole windows, ragged edges, and both shifted origins.
+    for (height, width, origin, publish) in [
+      (16, 24, NeuralRenderingWindowOrigin.zero, true), (19, 13, NeuralRenderingWindowOrigin(y: -4, x: 0), false),
+      (40, 33, NeuralRenderingWindowOrigin(y: -4, x: -4), true),
+    ] {
+      let input = normal([1, height, width, 32], scale: 0.5)
+      let reference = NeuralRenderingFusedWindowBlock.apply(input, expansionWeight: expansion,
+        feedForwardProjectionWeight: projection, feedForwardCosine: feedForwardCosine, qkvWeight: qkv,
+        attentionScale: scale, attentionBias: bias, attentionProjectionWeight: output,
+        attentionCosine: attentionCosine, windowOrigin: origin, publish: publish)
+      let weights = NeuralRenderingMatrixWindowBlock.Weights(expansion: expansion, feedForwardProjection: projection,
+        feedForwardCosine: feedForwardCosine, qkv: qkv, attentionScale: scale, attentionBias: bias,
+        attentionProjection: output, attentionCosine: attentionCosine, windowOrigin: origin)
+      let matrix = NeuralRenderingMatrixWindowBlock.apply(input, weights: weights, publish: publish)
+      XCTAssertEqual(matrix.shape, reference.shape)
+      XCTAssertTrue(all(isFinite(matrix)).item(Bool.self))
+      let scaleOfValues = abs(reference.asType(.float32)).mean().item(Float.self)
+      // The products are rounded once instead of in eight-wide half steps: values move by a rounding step.
+      XCTAssertLessThan(difference(matrix, reference).mean, 0.02 * scaleOfValues, "\(height)x\(width)")
+    }
+  }
+
+  func testEndBlocksMatchTheSeparatePasses() throws {
+    try XCTSkipUnless(NeuralRenderingMatrixWindowBlock.isSupported, "needs a GPU with matrix units")
+    MLXRandom.seed(11)
+    func weights(_ origin: NeuralRenderingWindowOrigin) -> NeuralRenderingMatrixWindowBlock.Weights {
+      NeuralRenderingMatrixWindowBlock.Weights(expansion: normal([32, 128], scale: 0.2),
+        feedForwardProjection: normal([128, 32], scale: 0.2),
+        feedForwardCosine: MLXRandom.uniform(low: 0.5, high: 1.0, [32]).asType(.float16), qkv: normal([32, 96], scale: 0.2),
+        attentionScale: MLXArray([Float(3)]).asType(.float16), attentionBias: normal([1, 64, 64], scale: 0.3),
+        attentionProjection: normal([32, 32], scale: 0.2),
+        attentionCosine: MLXRandom.uniform(low: 0.5, high: 1.0, [32]).asType(.float16), windowOrigin: origin)
+    }
+    // Block 0: adapter, block, publication and pool against the same steps one by one.
+    for (height, width) in [(16, 24), (22, 14)] {
+      let stem = weights(.zero)
+      let features = normal([1, height, width, 16], scale: 0.5), adapter = normal([16, 32], scale: 0.3)
+      let block = NeuralRenderingMatrixWindowBlock.apply(matmul(features, adapter), weights: stem, publish: false)
+      let separate = NeuralRenderingFusedGlue.publishAndPool(block, emitFull: true)
+      let fused = NeuralRenderingMatrixWindowBlock.applyStem(features: features, adapter: adapter, weights: stem)
+      XCTAssertGreaterThan(difference(fused.full, separate.full).equal, 0.999, "full \(height)x\(width)")
+      XCTAssertGreaterThan(difference(fused.pooled, separate.pooled).equal, 0.999, "pooled \(height)x\(width)")
+    }
+    // Block 70: merge, block and head against the same steps one by one.
+    for (height, width, origin) in [(16, 24, NeuralRenderingWindowOrigin.zero), (22, 14, NeuralRenderingWindowOrigin(y: -4, x: -4))] {
+      let post = weights(origin)
+      let low = normal([1, (height + 1) / 2, (width + 1) / 2, 32], scale: 0.5), skip = normal([1, height, width, 32], scale: 0.5)
+      let sine = MLXRandom.uniform(low: 0.3, high: 0.9, [32]).asType(.float16)
+      let cosine = MLXRandom.uniform(low: 0.3, high: 0.9, [32]).asType(.float16)
+      let head = normal([32, 8], scale: 0.3)
+      let merged = NeuralRenderingFusedGlue.upsampleMerge(low: low, skip: skip, lowScale: sine, skipScale: cosine, publish: false)
+      let features = NeuralRenderingMatrixWindowBlock.apply(merged, weights: post, publish: false)
+      let projected = matmul(features, head)
+      let separate = projected[0..., 0..., 0..., 0..<4] + projected[0..., 0..., 0..., 4..<8]
+      let fused = NeuralRenderingMatrixWindowBlock.applyPost(low: low, skip: skip, lowScale: sine, skipScale: cosine,
+        head: head, weights: post)
+      XCTAssertEqual(fused.shape, separate.shape)
+      // Half products summed in a different order: equal to a rounding step.
+      XCTAssertLessThan(difference(fused, separate).mean, 0.002, "\(height)x\(width)")
+    }
+  }
+
+  func testBranchedFeedForwardMatchesTheGEMMPath() throws {
+    try XCTSkipUnless(NeuralRenderingMatrixWindowBlock.isSupported, "needs a GPU with matrix units")
+    MLXRandom.seed(5)
+    for (channels, height, width) in [(64, 16, 24), (128, 9, 13), (256, 8, 9)] {
+      let groups = channels / 32
+      let expansion = normal([groups, 4, groups, 32, 32], scale: 0.1), branch = normal([groups, 4, 32, 32], scale: 0.2)
+      let output = normal([channels, channels], scale: 0.1)
+      let cosine = MLXRandom.uniform(low: 0.5, high: 1.0, [channels]).asType(.float16)
+      let input = normal([1, height, width, channels], scale: 0.5)
+      let dense = NeuralRenderingTransformerOperations.denseExpansionWeight(expansion)
+      let reference = NeuralRenderingFusedWindowAttention.cosineResidual(skip: input,
+        branch: NeuralRenderingTransformerOperations.denseBranchedFeedForward(input, denseExpansionWeight: dense,
+          groupedProjectionWeight: NeuralRenderingTransformerOperations.groupedProjectionWeight(branch),
+          outputProjectionWeight: output), cosine: cosine, publish: true)
+      let matrix = NeuralRenderingMatrixFeedForward.apply(input, denseExpansionWeight: dense,
+        groupedProjection: branch.reshaped([groups, 128, 32]), outputProjectionWeight: output, cosine: cosine)
+      XCTAssertEqual(matrix.shape, reference.shape)
+      // Both accumulate in float; a different summation order moves a rare value across an E4M3 boundary.
+      XCTAssertGreaterThan(difference(matrix, reference).equal, 0.99, "\(channels) channels")
+    }
+  }
+
+  func testWindowAttentionMatchesTheSIMDGroupKernel() throws {
+    try XCTSkipUnless(NeuralRenderingMatrixWindowBlock.isSupported, "needs a GPU with matrix units")
+    MLXRandom.seed(9)
+    for (heads, height, width, origin) in [
+      (2, 16, 24, NeuralRenderingWindowOrigin.zero), (4, 19, 13, NeuralRenderingWindowOrigin(y: -4, x: -4)),
+      (8, 11, 20, NeuralRenderingWindowOrigin(y: 0, x: -4)),
+    ] {
+      let qkv = normal([1, height, width, heads * 96], scale: 0.5)
+      let scale = MLXRandom.uniform(low: 2.0, high: 4.0, [heads]).asType(.float16), bias = normal([heads, 64, 64], scale: 0.3)
+      let reference = NeuralRenderingFusedWindowAttention.apply(qkv: qkv, attentionScale: scale, attentionBias: bias,
+        headCount: heads, windowOrigin: origin)
+      let matrix = NeuralRenderingMatrixWindowAttention.apply(qkv: qkv, attentionScale: scale, attentionBias: bias,
+        headCount: heads, windowOrigin: origin)
+      // Float accumulation in both; the summation order differs, so a value in tens of thousands may round the other way.
+      XCTAssertGreaterThan(difference(matrix, reference).equal, 0.9995, "\(heads) heads")
+    }
+  }
+}

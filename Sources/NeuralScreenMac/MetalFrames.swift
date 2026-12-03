@@ -35,8 +35,9 @@ struct RetainedMetalResources: @unchecked Sendable {
 /// capture, MLX, Metal presentation and the encoder can share retained frames.
 final class MetalFrames {
     let device: MTLDevice
-    private let queue: MTLCommandQueue
-    private let resizeState: MTLComputePipelineState
+    let queue: MTLCommandQueue
+    let library: MTLLibrary
+    let resizeState: MTLComputePipelineState
     private let compositeState: MTLComputePipelineState
     private var cache: CVMetalTextureCache
     private var pools = [String: CVPixelBufferPool]()
@@ -47,6 +48,7 @@ final class MetalFrames {
         }
         self.device = device; self.queue = queue
         let library = try ShaderLibrary.make(device: device)
+        self.library = library
         resizeState = try device.makeComputePipelineState(function: library.makeFunction(name: "resizeFrame")!)
         compositeState = try device.makeComputePipelineState(function: library.makeFunction(name: "compositeFrame")!)
         var created: CVMetalTextureCache?
@@ -84,7 +86,12 @@ final class MetalFrames {
     }
 
     func texture(_ buffer: CVPixelBuffer) throws -> (CVMetalTexture, MTLTexture) {
-        let format: MTLPixelFormat = CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_64RGBAHalf ? .rgba16Float : .bgra8Unorm
+        let format: MTLPixelFormat
+        switch CVPixelBufferGetPixelFormatType(buffer) {
+        case kCVPixelFormatType_64RGBAHalf: format = .rgba16Float
+        case kCVPixelFormatType_TwoComponent16Half: format = .rg16Float
+        default: format = .bgra8Unorm
+        }
         var wrapper: CVMetalTexture?
         guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, format,
             CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &wrapper) == kCVReturnSuccess,

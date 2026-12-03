@@ -10,6 +10,48 @@ or Apple product.
 
 Realtime NR.dlss processing of a YouTube video playing in Chrome: **~6 FPS**, using the **Cinematic** profile.
 
+## What this fork adds
+
+This fork of [gtrg55/dlss5-macos-overlay](https://github.com/gtrg55/dlss5-macos-overlay)
+targets smooth, low-smear Realtime play at high Processing Sizes, especially
+for 30 FPS games captured at 60 FPS (for example over PS Remote Play).
+
+- **Smooth Motion.** Realtime can show every captured frame instead of waiting
+  for the network. Between network refreshes, the last neural result is carried
+  along the scene motion using VideoToolbox optical flow. At motion edges, each
+  pixel picks the best-matching motion vector from its neighbours, and where no
+  vector matches, only the tone of the result is kept. This removes the ghosting
+  around moving objects.
+- **Matrix Units.** On M5-class GPUs, the network's window blocks (attention and
+  feed-forward) run on Metal 4 tensor operations. The network runs about 40%
+  faster, and the output differs from the reference kernels only by rounding.
+  You can turn it off in the footer. Video export always uses the reference kernels.
+- **Less wasted GPU work.** Repeated captures, such as every second frame of a
+  30 FPS game captured at 60 FPS, skip motion estimation entirely. Motion
+  candidates are searched once at 960×540 instead of at every output pixel.
+  The network reuses Smooth Motion's motion estimate. Padded 1080p inputs are
+  packed in one GPU pass.
+- **Settings carry over.** Settings saved by earlier builds keep their values
+  when new options are added.
+- **New diagnostics.** `--smooth-test` replays a recorded frame sequence
+  through Smooth Motion and reports quality and timing without screen capture.
+  `--reference-kernels`, `--source-size` and `--step` extend the existing
+  benchmarks.
+
+Measured on an M5 Pro by replaying a recorded 1080p gameplay clip with the
+overlay closed. Network time is per pass; error is the mean absolute
+difference from a full-rate reference, where lower means less smear:
+
+| Processing Size | Network time (upstream → fork) | Network refreshes/s (fork) | Smooth Motion error (upstream → fork) |
+| --- | --- | --- | --- |
+| 1920 px | 166 → 102 ms | 9.7 | 0.0089 → 0.0088 |
+| 1280 px | 85 → 51 ms | 18.0 | 0.0087 → 0.0085 |
+
+Live capture shares the GPU with the captured app and with screen capture
+itself, so live rates are lower. For 30 FPS games, start with Smooth Motion on,
+60 FPS capture and 1600 px. Move to 1920 px if the header's network rate stays
+near 10/s.
+
 ## Two workspaces
 
 | Realtime | Upload Video |
@@ -70,6 +112,22 @@ local files; the Upload Video tab does not send clips to a server.
 or exported image keeps the source resolution. **Before / After** shows the
 original on the left; set it to 0.00 for the full processed image.
 
+**Smooth Motion** (Realtime, off by default) displays every captured frame at
+once instead of only the frames the network has finished. The network keeps
+refreshing at the chosen Processing Size; between refreshes its result is
+carried along the scene motion with optical flow. Where motion cannot be
+trusted, such as newly revealed areas, only the tone of the result is kept
+until the next refresh. A capture that repeats the previous picture, as every
+second one does when a 30 FPS game is captured at 60 FPS, costs no motion
+estimate and is not redrawn. The header shows the display rate and the network
+refresh rate separately. Video export always runs the network on every frame.
+
+**Matrix Units** (shown on Macs whose GPU has them, M5 and later; on by default)
+runs the network's window blocks on Metal 4 tensor operations. It is markedly
+faster. Each matrix product is rounded once, where the reference kernels
+accumulate in half-precision steps, so the output differs by rounding only.
+Video export always uses the reference kernels.
+
 ## Checks
 
 Build and test the source without model weights or screen permissions:
@@ -107,7 +165,7 @@ Real inference and capture diagnostics require the local model and hardware.
 
 New application code is [MIT licensed](LICENSE). The original NeuralScreen
 license is retained in [Resources](Resources/NeuralScreen-LICENSE.txt).
-[MLX-DLSS](https://github.com/iamwavecut/MLX-DLSS) is vendored unmodified under
+[MLX-DLSS](https://github.com/iamwavecut/MLX-DLSS) is vendored under
 Apache-2.0; MLX Swift and other dependency notices are preserved separately.
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

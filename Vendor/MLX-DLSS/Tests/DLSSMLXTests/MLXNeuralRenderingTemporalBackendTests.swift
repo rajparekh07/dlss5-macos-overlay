@@ -1,3 +1,4 @@
+// Modified for the macOS overlay to verify padded GPU features against the CPU reference.
 import Foundation
 import MLX
 import DLSSCore
@@ -7,6 +8,24 @@ import XCTest
 
 final class MLXNeuralRenderingTemporalBackendTests: XCTestCase {
   private let deviceFeatureDisplayTolerance: Float = 0.000_2
+
+  func testPackedPaddingMatchesReferenceInBothPrecisions() throws {
+    let width = 17, height = 11
+    let values = (0..<(width * height * 16)).map { Float($0 % 251) / 113 }
+    let logical = try smallTensor(name: "features", channels: 16, width: width, height: height, values: values)
+    for (paddedWidth, paddedHeight) in [(17, 16), (32, 11), (64, 64)] {
+      let geometry = try NeuralRenderingNetworkGeometry(outputWidth: width, outputHeight: height,
+        networkWidth: paddedWidth, networkHeight: paddedHeight)
+      let expected = array(try geometry.extendFeatureTensor(logical, noiseFrameIndex: 7))
+      for dtype in [DType.float16, .float32] {
+        let packed = MLXNeuralRenderingDeviceTemporalBackend.packPaddedFeatures(
+          array(logical), geometry: geometry, noiseFrameIndex: 7, dtype: dtype)
+        XCTAssertEqual(packed.dtype, dtype)
+        XCTAssertEqual(packed.shape, expected.shape)
+        XCTAssertEqual(abs(packed - expected.asType(dtype)).max().item(Float.self), 0)
+      }
+    }
+  }
 
   func testConfidenceFeaturesMatchAnalyticalTranslationForFusedAndPaddedPaths() throws {
     let width = 5
