@@ -100,6 +100,12 @@ actor RenderEngine {
 
     init() throws { surfaces = try MetalFrames() }
 
+    // Student Model (StudentModel.swift): enhances each presented capture itself
+    // in Smooth Motion; passes frames through unless a weights file is installed.
+    private lazy var student = StudentRuntime(surfaces: surfaces)
+    /// Diagnostics: use this weights file instead of the installed one.
+    func setStudentWeights(_ url: URL) { student.weightsURL = url }
+
     func setFixedNetworkLatency(frames: Int?) { fixedNetworkLatencyFrames = frames }
     /// Diagnostics: displayed frames over which a new residual's tone glides in,
     /// instead of the Tone Glide setting's two (0 turns it off).
@@ -389,7 +395,8 @@ actor RenderEngine {
             presentedFrames += 1
             lastCapture = frame.pixels
         }
-        let output = try await presenter.reproject(original: frame.pixels, split: settings.split)
+        var output = try await presenter.reproject(original: frame.pixels, split: settings.split)
+        if settings.studentModel { output = try await student.enhance(original: frame.pixels, smooth: output, split: settings.split) }
         lastOutput = output; lastSplit = settings.split; residualArrived = false
         return RenderedFrame(pixels: output, capturedAt: frame.capturedAt,
             milliseconds: (ProcessInfo.processInfo.systemUptime - begin) * 1000,

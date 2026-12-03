@@ -106,6 +106,11 @@ struct LiveControlsView: View {
                     }
                     Toggle("Smooth Motion", isOn: $model.settings.smoothMotion)
                         .help("Show every captured frame at once and carry the latest neural frame along the scene motion until the network finishes the next one. Fast or newly revealed areas keep only its tone until then.")
+                    // Student Model: offered only once a weights file is installed (StudentModel.swift).
+                    if model.settings.smoothMotion && StudentFiles.available {
+                        Toggle("Student Model", isOn: $model.settings.studentModel)
+                            .help("Enhance every captured frame at full resolution with the small model trained from NR on your own raw recordings. The network keeps running and corrects it.")
+                    }
                     Text("Smooth Motion displays at the capture rate; the network refreshes behind it. Clicks pass through the overlay. ⌥⌘0 stops processing. ⌥⌘1 toggles the overlay.")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
