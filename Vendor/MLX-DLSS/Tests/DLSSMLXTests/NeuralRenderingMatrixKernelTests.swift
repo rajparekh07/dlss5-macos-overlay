@@ -137,6 +137,38 @@ final class NeuralRenderingMatrixKernelTests: XCTestCase {
     }
   }
 
+  func testFusedAttentionBlockMatchesTheSeparatePasses() throws {
+    try XCTSkipUnless(NeuralRenderingMatrixWindowBlock.isSupported, "needs a GPU with matrix units")
+    MLXRandom.seed(13)
+    for heads in NeuralRenderingMatrixWindowAttention.blockHeadCounts.sorted() {
+      let channels = heads * 32
+      for (height, width, origin, publish) in [
+        (16, 24, NeuralRenderingWindowOrigin.zero, true), (19, 13, NeuralRenderingWindowOrigin(y: -4, x: -4), true),
+        (11, 20, NeuralRenderingWindowOrigin(y: 0, x: -4), false), (40, 33, NeuralRenderingWindowOrigin(y: -4, x: 0), true),
+      ] {
+        // The block input is a published tensor.
+        let input = NeuralRenderingTransformerOperations.e4m3RoundTrip(normal([1, height, width, channels], scale: 0.5))
+        let qkv = normal([channels, channels * 3], scale: 0.15), projection = normal([channels, channels], scale: 0.15)
+        let scale = MLXRandom.uniform(low: 2.0, high: 4.0, [heads]).asType(.float16), bias = normal([heads, 64, 64], scale: 0.3)
+        let cosine = MLXRandom.uniform(low: 0.5, high: 1.0, [channels]).asType(.float16)
+        let attended = NeuralRenderingMatrixWindowAttention.apply(qkv: matmul(input, qkv), attentionScale: scale,
+          attentionBias: bias, headCount: heads, windowOrigin: origin)
+        let separate = NeuralRenderingFusedWindowAttention.cosineResidual(skip: input,
+          branch: matmul(attended, projection), cosine: cosine, publish: publish)
+        let fused = NeuralRenderingMatrixWindowAttention.applyBlock(input,
+          headMajorQKVWeight: NeuralRenderingMatrixWindowAttention.headMajorQKVWeight(qkv, headCount: heads),
+          attentionScale: scale, attentionBias: bias, projectionWeight: projection, cosine: cosine,
+          headCount: heads, windowOrigin: origin, publish: publish)
+        XCTAssertEqual(fused.shape, separate.shape)
+        let (mean, equal) = difference(fused, separate)
+        let scaleOfValues = abs(separate.asType(.float32)).mean().item(Float.self)
+        // Float accumulation in both (bit-identical on these inputs); allow a rare value to round the other way.
+        XCTAssertGreaterThan(equal, 0.98, "\(heads) heads \(height)x\(width)")
+        XCTAssertLessThan(mean, 0.002 * scaleOfValues, "\(heads) heads \(height)x\(width)")
+      }
+    }
+  }
+
   func testWindowAttentionMatchesTheSIMDGroupKernel() throws {
     try XCTSkipUnless(NeuralRenderingMatrixWindowBlock.isSupported, "needs a GPU with matrix units")
     MLXRandom.seed(9)

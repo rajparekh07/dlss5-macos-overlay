@@ -259,6 +259,8 @@ struct NeuralRenderingWindowBlock {
         ? NeuralRenderingTransformerOperations.denseExpansionWeight(expansionWeight) : nil
       let groupedProjection = compileBlock
         ? NeuralRenderingTransformerOperations.groupedProjectionWeight(branchProjectionWeight) : nil
+      let headMajorQKV = compileBlock && NeuralRenderingMatrixWindowAttention.blockHeadCounts.contains(headCount)
+        ? NeuralRenderingMatrixWindowAttention.headMajorQKVWeight(qkvWeight, headCount: headCount) : nil
       operation = { input, publishedOutput in
         NeuralRenderingTransformerOperations.branchedWindowBlock(
           input,
@@ -279,6 +281,7 @@ struct NeuralRenderingWindowBlock {
           fusedAttention: compileBlock,
           denseExpansionWeight: denseExpansion,
           groupedProjectionWeight: groupedProjection,
+          headMajorQKVWeight: headMajorQKV,
           publishedOutput: publishedOutput
         )
       }
@@ -2743,6 +2746,7 @@ enum NeuralRenderingTransformerOperations {
     fusedAttention: Bool = false,
     denseExpansionWeight: MLXArray? = nil,
     groupedProjectionWeight: MLXArray? = nil,
+    headMajorQKVWeight: MLXArray? = nil,
     publishedOutput: Bool? = nil
   ) -> MLXArray {
     precondition(input.ndim == 4)
@@ -2799,6 +2803,20 @@ enum NeuralRenderingTransformerOperations {
             cosine: feedForwardCosine
           )
         )
+    }
+    if let headMajorQKVWeight, let publishedOutput, NeuralRenderingMatrixWindowBlock.isEnabled,
+      NeuralRenderingMatrixWindowBlock.isSupported, NeuralRenderingMatrixWindowAttention.blockEnabled,
+      fusedAttention, fusedAttentionEnabled, fusedAttentionHeadCounts?.contains(headCount) ?? true,
+      fusedOutputResidualEnabled, fusedResidualEnabled, preciseSoftmax,
+      windowSize == NeuralRenderingFusedWindowAttention.windowSize,
+      NeuralRenderingMatrixWindowAttention.blockHeadCounts.contains(headCount),
+      feedForwardOutput.dtype == .float16, feedForwardOutput.shape[0] == 1, channels == headCount * 32
+    {
+      // Projection, attention core, output projection and residual in one kernel.
+      return NeuralRenderingMatrixWindowAttention.applyBlock(
+        feedForwardOutput, headMajorQKVWeight: headMajorQKVWeight, attentionScale: attentionScale,
+        attentionBias: attentionBias, projectionWeight: attentionProjectionWeight, cosine: attentionCosine,
+        headCount: headCount, windowOrigin: windowOrigin, publish: publishedOutput)
     }
     let attentionBranch = windowAttention(
       feedForwardOutput,
