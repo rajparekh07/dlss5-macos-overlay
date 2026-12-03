@@ -158,6 +158,7 @@ final class NeuralRenderingMatrixKernelTests: XCTestCase {
       for (height, width, origin, publish) in [
         (16, 24, NeuralRenderingWindowOrigin.zero, true), (19, 13, NeuralRenderingWindowOrigin(y: -4, x: -4), true),
         (11, 20, NeuralRenderingWindowOrigin(y: 0, x: -4), false), (40, 33, NeuralRenderingWindowOrigin(y: -4, x: 0), true),
+        (18, 22, NeuralRenderingWindowOrigin(y: -4, x: -4), true),
       ] {
         // The block input is a published tensor.
         let input = NeuralRenderingTransformerOperations.e4m3RoundTrip(normal([1, height, width, channels], scale: 0.5))
@@ -178,6 +179,21 @@ final class NeuralRenderingMatrixKernelTests: XCTestCase {
         // Float accumulation in both (bit-identical on these inputs); allow a rare value to round the other way.
         XCTAssertGreaterThan(equal, 0.98, "\(heads) heads \(height)x\(width)")
         XCTAssertLessThan(mean, 0.002 * scaleOfValues, "\(heads) heads \(height)x\(width)")
+        // The downsample transition: pool, publication, projection, publication.
+        guard height.isMultiple(of: 2), width.isMultiple(of: 2) else { continue }
+        let downWeight = normal([channels, channels * 2], scale: 0.1)
+        let unpublished = NeuralRenderingMatrixWindowAttention.applyBlock(input,
+          headMajorQKVWeight: NeuralRenderingMatrixWindowAttention.headMajorQKVWeight(qkv, headCount: heads),
+          attentionScale: scale, attentionBias: bias, projectionWeight: projection, cosine: cosine,
+          headCount: heads, windowOrigin: origin, publish: false)
+        let pooled = NeuralRenderingFusedGlue.publishAndPool(unpublished, emitFull: false).pooled
+        let separateDown = NeuralRenderingTransformerOperations.e4m3RoundTrip(matmul(pooled, downWeight))
+        let fusedDown = NeuralRenderingMatrixWindowAttention.applyBlock(input,
+          headMajorQKVWeight: NeuralRenderingMatrixWindowAttention.headMajorQKVWeight(qkv, headCount: heads),
+          attentionScale: scale, attentionBias: bias, projectionWeight: projection, cosine: cosine,
+          headCount: heads, windowOrigin: origin, publish: false, downsampleWeight: downWeight)
+        XCTAssertEqual(fusedDown.shape, separateDown.shape)
+        XCTAssertGreaterThan(difference(fusedDown, separateDown).equal, 0.99, "downsample \(heads) heads \(height)x\(width)")
       }
     }
   }

@@ -201,6 +201,9 @@ struct NeuralRenderingWindowBlock {
   /// The weights of a single-head 32-channel block, for the matrix-unit kernels
   /// that take over the passes around the first and last block.
   let matrixWeights: NeuralRenderingMatrixWindowBlock.Weights?
+  /// Multi-head blocks: the block, the 2×2 pool of its unpublished output and the
+  /// downsample projection in the matrix-unit kernels, when they apply.
+  private let downsampleBody: ((MLXArray, MLXArray) -> MLXArray?)?
 
   init(
     weights: ValidatedWeights,
@@ -240,6 +243,7 @@ struct NeuralRenderingWindowBlock {
       weights, name: "\(prefix).attn_cos_skip", shape: [channels]
     )
     let operation: (MLXArray, Bool?) -> MLXArray
+    var downsampleOperation: ((MLXArray, MLXArray) -> MLXArray?)?
     var fusedWindow: ((MLXArray, Bool) -> MLXArray)?
     var matrixWeights: NeuralRenderingMatrixWindowBlock.Weights?
     if channels >= 64 {
@@ -284,6 +288,40 @@ struct NeuralRenderingWindowBlock {
           headMajorQKVWeight: headMajorQKV,
           publishedOutput: publishedOutput
         )
+      }
+      if let headMajorQKV {
+        downsampleOperation = { input, downsampleWeight in
+          guard NeuralRenderingTransformerOperations.fusedOutputResidualEnabled,
+            NeuralRenderingMatrixWindowAttention.fusesDownsample,
+            NeuralRenderingTransformerOperations.matrixAttentionBlockApplies(input, headCount: headCount,
+              windowSize: NeuralRenderingGraphContract.windowSize, preciseSoftmax: true, fusedAttention: true),
+            input.shape[1].isMultiple(of: 2), input.shape[2].isMultiple(of: 2),
+            windowOrigin.y.isMultiple(of: 2), windowOrigin.x.isMultiple(of: 2)
+          else { return nil }
+          return NeuralRenderingTransformerOperations.branchedWindowBlock(
+            input,
+            expansionWeight: expansionWeight,
+            branchProjectionWeight: branchProjectionWeight,
+            outputProjectionWeight: outputProjectionWeight,
+            feedForwardCosine: feedForwardCosine,
+            qkvWeight: qkvWeight,
+            attentionScale: attentionScale,
+            attentionBias: attentionBias,
+            attentionProjectionWeight: attentionProjectionWeight,
+            attentionCosine: attentionCosine,
+            headCount: headCount,
+            windowSize: NeuralRenderingGraphContract.windowSize,
+            windowOrigin: windowOrigin,
+            preciseSoftmax: true,
+            fusedFeedForward: true,
+            fusedAttention: true,
+            denseExpansionWeight: denseExpansion,
+            groupedProjectionWeight: groupedProjection,
+            headMajorQKVWeight: headMajorQKV,
+            publishedOutput: false,
+            downsampleWeight: downsampleWeight
+          )
+        }
       }
     } else {
       let expansionWeight = try Self.require(
@@ -343,6 +381,7 @@ struct NeuralRenderingWindowBlock {
     self.body = operation
     self.fusedBody = fusedWindow
     self.matrixWeights = matrixWeights
+    self.downsampleBody = downsampleOperation
     self.fusesOutputResidual =
       compileBlock && channels >= 64 && NeuralRenderingTransformerOperations.fusedOutputResidualEnabled
     // Block 0 is average-pooled before its single E4M3 publication and block 70
@@ -374,6 +413,13 @@ struct NeuralRenderingWindowBlock {
       return body(input, false)
     }
     return body(input, nil)
+  }
+
+  /// The downsample transition after this block (`[C, 2C]` projection of the
+  /// published 2×2 pool of the unpublished output, published), or nil when the
+  /// matrix-unit kernels do not cover it.
+  func downsampled(_ input: MLXArray, projection: MLXArray) -> MLXArray? {
+    downsampleBody?(input, projection)
   }
 
   private static func require(
@@ -1393,6 +1439,11 @@ struct NeuralRenderingDownsampleBlock {
     {
       // The 32-channel block, pool, publication, projection and publication in one kernel.
       return NeuralRenderingMatrixWindowBlock.applyDownsample(input, weights: matrixWeights, projection: weight)
+    }
+    if NeuralRenderingFusedGlue.enabled, !padsForSplitTransition,
+      let fused = windowBlock.downsampled(input, projection: weight)
+    {
+      return fused
     }
     let transformed = windowBlock.unpublished(input)
     let downsampleInput =
@@ -2756,7 +2807,8 @@ enum NeuralRenderingTransformerOperations {
     denseExpansionWeight: MLXArray? = nil,
     groupedProjectionWeight: MLXArray? = nil,
     headMajorQKVWeight: MLXArray? = nil,
-    publishedOutput: Bool? = nil
+    publishedOutput: Bool? = nil,
+    downsampleWeight: MLXArray? = nil
   ) -> MLXArray {
     precondition(input.ndim == 4)
     let feedForwardOutput: MLXArray
@@ -2813,20 +2865,19 @@ enum NeuralRenderingTransformerOperations {
           )
         )
     }
-    if let headMajorQKVWeight, let publishedOutput, NeuralRenderingMatrixWindowBlock.isEnabled,
-      NeuralRenderingMatrixWindowBlock.isSupported, NeuralRenderingMatrixWindowAttention.blockEnabled,
-      fusedAttention, fusedAttentionEnabled, fusedAttentionHeadCounts?.contains(headCount) ?? true,
-      fusedOutputResidualEnabled, fusedResidualEnabled, preciseSoftmax,
-      windowSize == NeuralRenderingFusedWindowAttention.windowSize,
-      NeuralRenderingMatrixWindowAttention.blockHeadCounts.contains(headCount),
-      feedForwardOutput.dtype == .float16, feedForwardOutput.shape[0] == 1, channels == headCount * 32
+    if let headMajorQKVWeight, let publishedOutput,
+      matrixAttentionBlockApplies(feedForwardOutput, headCount: headCount, windowSize: windowSize,
+        preciseSoftmax: preciseSoftmax, fusedAttention: fusedAttention)
     {
-      // Projection, attention core, output projection and residual in one kernel.
+      // Projection, attention core, output projection and residual in one kernel
+      // (and the downsample transition's pool and projection when given).
       return NeuralRenderingMatrixWindowAttention.applyBlock(
         feedForwardOutput, headMajorQKVWeight: headMajorQKVWeight, attentionScale: attentionScale,
         attentionBias: attentionBias, projectionWeight: attentionProjectionWeight, cosine: attentionCosine,
-        headCount: headCount, windowOrigin: windowOrigin, publish: publishedOutput)
+        headCount: headCount, windowOrigin: windowOrigin, publish: publishedOutput,
+        downsampleWeight: downsampleWeight)
     }
+    precondition(downsampleWeight == nil, "the downsample transition is only fused with the attention block")
     let attentionBranch = windowAttention(
       feedForwardOutput,
       qkvWeight: qkvWeight,
@@ -2842,6 +2893,20 @@ enum NeuralRenderingTransformerOperations {
     return outputResidual(
       skip: feedForwardOutput, branch: attentionBranch, cosine: attentionCosine,
       publishedOutput: publishedOutput)
+  }
+
+  /// Whether `branchedWindowBlock` runs its attention half as one matrix-unit
+  /// kernel (`NeuralRenderingMatrixWindowAttention.applyBlock`) for this input.
+  static func matrixAttentionBlockApplies(
+    _ input: MLXArray, headCount: Int, windowSize: Int, preciseSoftmax: Bool, fusedAttention: Bool
+  ) -> Bool {
+    NeuralRenderingMatrixWindowBlock.isEnabled && NeuralRenderingMatrixWindowBlock.isSupported
+      && NeuralRenderingMatrixWindowAttention.blockEnabled && fusedAttention && fusedAttentionEnabled
+      && (fusedAttentionHeadCounts?.contains(headCount) ?? true)
+      && fusedOutputResidualEnabled && fusedResidualEnabled && preciseSoftmax
+      && windowSize == NeuralRenderingFusedWindowAttention.windowSize
+      && NeuralRenderingMatrixWindowAttention.blockHeadCounts.contains(headCount)
+      && input.ndim == 4 && input.dtype == .float16 && input.shape[0] == 1 && input.shape[3] == headCount * 32
   }
 
   /// The block's final residual. With `publishedOutput`, the caller delegates

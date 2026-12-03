@@ -170,11 +170,7 @@ enum NeuralRenderingMatrixWindowAttention {
   /// the block output at the end), P one head's q|k|v (64×PSTRIDE; the scores
   /// and probabilities take the q|k columns once q·kᵀ is in registers, the
   /// attended values the q columns), R reciprocals.
-  private static let blockKernel = MLXFast.metalKernel(
-    name: "mlxdlss_matrix_window_attention_block",
-    inputNames: ["input", "qkvWeight", "attentionScale", "attentionBias", "projection", "cosine", "params"],
-    outputNames: ["output"],
-    source: #"""
+  private static let blockBodySource = #"""
       using namespace mpp::tensor_ops;
       typedef tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> window_matrix;
       typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> weight_matrix;
@@ -357,6 +353,9 @@ enum NeuralRenderingMatrixWindowAttention {
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
+      """#
+
+  private static let blockSinkSource = #"""
       device half4* output4 = (device half4*)output;
       for (uint i = tid; i < 16 * C; i += 128) {
         const uint token = i / (C / 4), c4 = i % (C / 4);
@@ -366,15 +365,75 @@ enum NeuralRenderingMatrixWindowAttention {
         if (publish) { value = mlxdlss_e4m3_half(value); }
         output4[(uint(y) * width + uint(x)) * (C / 4) + c4] = value;
       }
-      """#,
-    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
-      + NeuralRenderingTransformerOperations.e4m3MatrixMetalHeaderText
+      """#
+
+  /// Downsample transitions (blocks 8 and 14): the 2×2 average pool of the
+  /// unpublished output in X (half sums in row-major order, like the pool
+  /// kernel), published, projected to 2C channels and published again.
+  /// Threadgroup memory: the pooled 16×C and the projected 16×2C in P.
+  private static let blockDownSinkSource = #"""
+      device half4* output4 = (device half4*)output;
+      threadgroup half* pooled = P;
+      threadgroup half* projectedRows = P + 16 * C;
+      for (uint i = tid; i < 4 * C; i += 128) {
+        const uint group = i / (C / 4), c4 = i % (C / 4);
+        const uint first = (group / 4) * 16 + (group % 4) * 2;
+        half4 sum = X4[first * (C / 4) + c4];
+        sum = sum + X4[(first + 1) * (C / 4) + c4];
+        sum = sum + X4[(first + 8) * (C / 4) + c4];
+        sum = sum + X4[(first + 9) * (C / 4) + c4];
+        ((threadgroup half4*)pooled)[i] = mlxdlss_e4m3_half(sum * half4(0.25h));
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      {
+        constexpr auto descriptor = matmul2d_descriptor(16, 2 * C, C);
+        matmul2d<descriptor, metal::execution_simdgroups<4>> product;
+        window_matrix left(pooled, dextents<int32_t, 2>(C, 16));
+        weight_matrix right((device half*)downWeight, dextents<int32_t, 2>(2 * C, C));
+        auto projected = product.template get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
+        for (ushort i = 0; i < projected.get_capacity(); ++i) { projected[i] = 0.0h; }
+        product.run(left, right, projected);
+        for (ushort i = 0; i < projected.get_capacity(); ++i) { projected[i] = mlxdlss_e4m3_half(projected[i]); }
+        window_matrix store(projectedRows, dextents<int32_t, 2>(2 * C, 16));
+        projected.store(store);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = tid; i < 8 * C; i += 128) {
+        const uint group = i / (C / 2), c4 = i % (C / 2);
+        const int y = rowY0 + int(group / 4) * 2, x = colX0 + int(group % 4) * 2;
+        if (y < 0 || y >= int(height) || x < 0 || x >= int(width)) { continue; }
+        output4[((uint(y) / 2) * (width / 2) + uint(x) / 2) * (C / 2) + c4] = ((threadgroup half4*)projectedRows)[i];
+      }
+      """#
+
+  private static let blockInputNames = ["input", "qkvWeight", "attentionScale", "attentionBias", "projection", "cosine"]
+  private static let blockHeader = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+    + NeuralRenderingTransformerOperations.e4m3MatrixMetalHeaderText
+
+  private static let blockKernel = MLXFast.metalKernel(
+    name: "mlxdlss_matrix_window_attention_block",
+    inputNames: blockInputNames + ["params"],
+    outputNames: ["output"],
+    source: blockBodySource + blockSinkSource,
+    header: blockHeader
+  )
+
+  private static let blockDownKernel = MLXFast.metalKernel(
+    name: "mlxdlss_matrix_window_attention_block_down",
+    inputNames: blockInputNames + ["downWeight", "params"],
+    outputNames: ["output"],
+    source: blockBodySource + blockDownSinkSource,
+    header: blockHeader
   )
 
   /// `MLXDLSS_MATRIX_ATTENTION_BLOCK=0` keeps the projection GEMMs and the
   /// residual as separate passes around the attention core.
   nonisolated(unsafe) static var blockEnabled: Bool =
     ProcessInfo.processInfo.environment["MLXDLSS_MATRIX_ATTENTION_BLOCK"] != "0"
+  /// `MLXDLSS_MATRIX_ATTENTION_DOWNSAMPLE=0` keeps the pool and projection of the
+  /// 64- and 128-channel downsample transitions as separate passes.
+  nonisolated(unsafe) static var fusesDownsample: Bool =
+    ProcessInfo.processInfo.environment["MLXDLSS_MATRIX_ATTENTION_DOWNSAMPLE"] != "0"
   /// Head counts the fused attention block serves: the window input (64×C)
   /// and one head's q|k|v must fit the threadgroup memory, which rules out
   /// eight heads; `MLXDLSS_MATRIX_ATTENTION_BLOCK_HEADS=2` narrows it (diagnostics).
@@ -403,7 +462,8 @@ enum NeuralRenderingMatrixWindowAttention {
     cosine: MLXArray,
     headCount: Int,
     windowOrigin: NeuralRenderingWindowOrigin,
-    publish: Bool
+    publish: Bool,
+    downsampleWeight: MLXArray? = nil
   ) -> MLXArray {
     precondition(input.ndim == 4 && input.shape[0] == 1 && input.dtype == .float16)
     let channels = headCount * 32
@@ -415,10 +475,26 @@ enum NeuralRenderingMatrixWindowAttention {
     let params = NeuralRenderingKernelParameters.array(
       [UInt32(height), UInt32(width), UInt32(padTop), UInt32(padLeft), publish ? UInt32(1) : UInt32(0)])
     let half = { (array: MLXArray) in array.asType(.float16) }
+    let inputs = [input, headMajorQKVWeight, half(attentionScale), half(attentionBias).reshaped([headCount * 64 * 64]),
+      half(projectionWeight), half(cosine)]
+    let template: [(String, any KernelTemplateArg)] = [
+      ("HEADS", headCount), ("PSTRIDE", 96), ("constantAttentionScale", headCount < 8)]
+    if let downsampleWeight {
+      // The pooled 2×2 cells must lie inside the windows.
+      precondition(height.isMultiple(of: 2) && width.isMultiple(of: 2) && padTop.isMultiple(of: 2) && padLeft.isMultiple(of: 2))
+      precondition(downsampleWeight.shape == [channels, channels * 2])
+      return blockDownKernel(
+        inputs + [half(downsampleWeight), params],
+        template: template,
+        grid: (windowsY * windowsX * 128, 1, 1),
+        threadGroup: (128, 1, 1),
+        outputShapes: [[1, height / 2, width / 2, channels * 2]],
+        outputDTypes: [.float16]
+      )[0]
+    }
     return blockKernel(
-      [input, headMajorQKVWeight, half(attentionScale), half(attentionBias).reshaped([headCount * 64 * 64]),
-       half(projectionWeight), half(cosine), params],
-      template: [("HEADS", headCount), ("PSTRIDE", 96), ("constantAttentionScale", headCount < 8)],
+      inputs + [params],
+      template: template,
       grid: (windowsY * windowsX * 128, 1, 1),
       threadGroup: (128, 1, 1),
       outputShapes: [input.shape],
