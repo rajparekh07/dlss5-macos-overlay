@@ -48,12 +48,12 @@ enum NeuralRenderingMatrixWindowBlock {
       //                   attended 64×32 (A); the scores, then probabilities, take
       //                   the q|k columns of P (S, 64×64 at row stride 96) once
       //                   q·kᵀ is in registers
-      threadgroup half4 arena4[3072];
+      threadgroup half4 arena4[(4096 + (64 * HIDDEN_CHUNK > 6144 ? 64 * HIDDEN_CHUNK : 6144)) / 4];
       threadgroup half* X = (threadgroup half*)arena4;
       threadgroup half* F = X + 2048;
       threadgroup half* H = X + 4096;
       threadgroup half* P = H;
-      threadgroup half* A = H + 6144;
+      threadgroup half* A = H;
       threadgroup half* S = H;
       const uint tid = thread_position_in_threadgroup.x;
 
@@ -91,36 +91,46 @@ enum NeuralRenderingMatrixWindowBlock {
       """#
 
   private static let coreSource = #"""
-      // Feed-forward: expansion, gate, E4M3; projection; residual.
+      // Feed-forward: expansion, gate, E4M3 and projection per HIDDEN_CHUNK hidden
+      // columns (the projection accumulates in float over the chunks and rounds
+      // once, like one product over all 128); residual.
       {
-        constexpr auto descriptor = matmul2d_descriptor(64, 128, 32);
-        matmul2d<descriptor, metal::execution_simdgroups<4>> product;
-        window_matrix left(X, dextents<int32_t, 2>(32, 64));
-        weight_matrix right((device half*)expansion, dextents<int32_t, 2>(128, 32));
-        auto hidden = product.get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
-        for (ushort i = 0; i < hidden.get_capacity(); ++i) { hidden[i] = 0.0h; }
-        product.run(left, right, hidden);
-        for (ushort i = 0; i < hidden.get_capacity(); ++i) {
-          half value = hidden[i];
-          half clamped = clamp(value, half(-4.0), half(4.0));
-          half linear = fma(abs(clamped), half(-0.055908203125), half(0.447265625));
-          half gate = fma(clamped, linear, half(0.89453125));
-          hidden[i] = mlxdlss_e4m3_half(value * gate);
+        constexpr auto projectionDescriptor = matmul2d_descriptor(64, 32, HIDDEN_CHUNK, false, false, false,
+          matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<projectionDescriptor, metal::execution_simdgroups<4>> projectionProduct;
+        window_matrix hiddenView(H, dextents<int32_t, 2>(HIDDEN_CHUNK, 64));
+        weight_matrix projectionView((device half*)projection, dextents<int32_t, 2>(32, HIDDEN_CHUNK));
+        auto branch = projectionProduct.template get_destination_cooperative_tensor<decltype(hiddenView), decltype(projectionView), float>();
+        for (ushort i = 0; i < branch.get_capacity(); ++i) { branch[i] = 0.0f; }
+        for (uint chunk = 0; chunk < 128 / HIDDEN_CHUNK; ++chunk) {
+          constexpr auto descriptor = matmul2d_descriptor(64, HIDDEN_CHUNK, 32);
+          matmul2d<descriptor, metal::execution_simdgroups<4>> product;
+          window_matrix left(X, dextents<int32_t, 2>(32, 64));
+          const array<int32_t, 2> expansionStrides = {1, 128};
+          weight_matrix right((device half*)expansion + chunk * HIDDEN_CHUNK, dextents<int32_t, 2>(HIDDEN_CHUNK, 32), expansionStrides);
+          auto hidden = product.template get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
+          for (ushort i = 0; i < hidden.get_capacity(); ++i) { hidden[i] = 0.0h; }
+          product.run(left, right, hidden);
+          for (ushort i = 0; i < hidden.get_capacity(); ++i) {
+            half value = hidden[i];
+            half clamped = clamp(value, half(-4.0), half(4.0));
+            half linear = fma(abs(clamped), half(-0.055908203125), half(0.447265625));
+            half gate = fma(clamped, linear, half(0.89453125));
+            hidden[i] = mlxdlss_e4m3_half(value * gate);
+          }
+          // The previous chunk's projection may still read H.
+          if (chunk > 0) { threadgroup_barrier(mem_flags::mem_threadgroup); }
+          hidden.store(hiddenView);
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          weight_matrix right2((device half*)projection + chunk * HIDDEN_CHUNK * 32, dextents<int32_t, 2>(32, HIDDEN_CHUNK));
+          projectionProduct.run(hiddenView, right2, branch);
         }
-        window_matrix store(H, dextents<int32_t, 2>(128, 64));
-        hidden.store(store);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      {
-        constexpr auto descriptor = matmul2d_descriptor(64, 32, 128);
-        matmul2d<descriptor, metal::execution_simdgroups<4>> product;
-        window_matrix left(H, dextents<int32_t, 2>(128, 64));
-        weight_matrix right((device half*)projection, dextents<int32_t, 2>(32, 128));
-        auto branch = product.get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
-        for (ushort i = 0; i < branch.get_capacity(); ++i) { branch[i] = 0.0h; }
-        product.run(left, right, branch);
-        window_matrix store(F, dextents<int32_t, 2>(32, 64));
-        branch.store(store);
+        for (ushort i = 0; i < branch.get_capacity(); ++i) {
+          if (branch.is_valid_element(i)) {
+            auto at = branch.get_multidimensional_index(i);
+            F[at[1] * 32 + at[0]] = half(branch[i]);
+          }
+        }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       // Residual: F = branch + X · cos.
@@ -246,7 +256,9 @@ enum NeuralRenderingMatrixWindowBlock {
         for (ushort i = 0; i < attended.get_capacity(); ++i) { attended[i] = 0.0h; }
         product.run(left, right, attended);
         for (ushort i = 0; i < attended.get_capacity(); ++i) { attended[i] = mlxdlss_e4m3_half(attended[i]); }
-        window_matrix store(A, dextents<int32_t, 2>(32, 64));
+        // Over the q columns, once every simdgroup has read the probabilities.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        window_matrix store(A, dextents<int32_t, 2>(32, 64), strides);
         attended.store(store);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -255,7 +267,8 @@ enum NeuralRenderingMatrixWindowBlock {
       {
         constexpr auto descriptor = matmul2d_descriptor(64, 32, 32);
         matmul2d<descriptor, metal::execution_simdgroups<4>> product;
-        window_matrix left(A, dextents<int32_t, 2>(32, 64));
+        const array<int32_t, 2> strides = {1, 96};
+        window_matrix left(A, dextents<int32_t, 2>(32, 64), strides);
         weight_matrix right((device half*)attentionProjection, dextents<int32_t, 2>(32, 32));
         auto projected = product.get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
         for (ushort i = 0; i < projected.get_capacity(); ++i) { projected[i] = 0.0h; }
@@ -437,6 +450,11 @@ enum NeuralRenderingMatrixWindowBlock {
   /// merge before block 70 and the output head as separate passes (diagnostics).
   nonisolated(unsafe) static var fusesEnds: Bool = ProcessInfo.processInfo.environment["MLXDLSS_MATRIX_ENDS"] != "0"
 
+  /// Hidden columns per feed-forward pass (`MLXDLSS_MATRIX_HIDDEN_CHUNK=128` keeps
+  /// all 128 in one pass, at 24 instead of 20 KB of threadgroup memory).
+  nonisolated(unsafe) static var hiddenChunk: Int =
+    ProcessInfo.processInfo.environment["MLXDLSS_MATRIX_HIDDEN_CHUNK"] == "128" ? 128 : 64
+
   private static func dispatch(
     _ kernel: MLXFast.MLXFastKernel, leading: [MLXArray], weights: Weights, height: Int, width: Int,
     extraParameters: [UInt32] = [], publish: Bool, outputShapes: [[Int]]
@@ -450,6 +468,7 @@ enum NeuralRenderingMatrixWindowBlock {
       [UInt32(height), UInt32(width), UInt32(padTop), UInt32(padLeft), publish ? UInt32(1) : UInt32(0)] + extraParameters)
     return kernel(
       leading + weights.inputs + [params],
+      template: [("HIDDEN_CHUNK", hiddenChunk)],
       grid: (windowsY * windowsX * 128, 1, 1),
       threadGroup: (128, 1, 1),
       outputShapes: outputShapes,
