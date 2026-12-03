@@ -103,7 +103,7 @@ enum NeuralRenderingMatrixWindowBlock {
           half clamped = clamp(value, half(-4.0), half(4.0));
           half linear = fma(abs(clamped), half(-0.055908203125), half(0.447265625));
           half gate = fma(clamped, linear, half(0.89453125));
-          hidden[i] = half(float(mlxdlss_e4m3(value * gate)));
+          hidden[i] = mlxdlss_e4m3_half(value * gate);
         }
         window_matrix store(H, dextents<int32_t, 2>(128, 64));
         hidden.store(store);
@@ -174,9 +174,7 @@ enum NeuralRenderingMatrixWindowBlock {
           value *= X[part * 64 + token];
           if (part == 0) { value *= scale; }
         }
-        P4[i] = half4(
-          half(float(mlxdlss_e4m3(value.x))), half(float(mlxdlss_e4m3(value.y))),
-          half(float(mlxdlss_e4m3(value.z))), half(float(mlxdlss_e4m3(value.w))));
+        P4[i] = mlxdlss_e4m3_half(value);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -222,9 +220,7 @@ enum NeuralRenderingMatrixWindowBlock {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint i = tid; i < 1024; i += 128) {
         half4 probability = S4[i] * X[i / 16];
-        S4[i] = half4(
-          half(float(mlxdlss_e4m3(probability.x))), half(float(mlxdlss_e4m3(probability.y))),
-          half(float(mlxdlss_e4m3(probability.z))), half(float(mlxdlss_e4m3(probability.w))));
+        S4[i] = mlxdlss_e4m3_unit(probability);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -238,7 +234,7 @@ enum NeuralRenderingMatrixWindowBlock {
         auto attended = product.get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
         for (ushort i = 0; i < attended.get_capacity(); ++i) { attended[i] = 0.0h; }
         product.run(left, right, attended);
-        for (ushort i = 0; i < attended.get_capacity(); ++i) { attended[i] = half(float(mlxdlss_e4m3(attended[i]))); }
+        for (ushort i = 0; i < attended.get_capacity(); ++i) { attended[i] = mlxdlss_e4m3_half(attended[i]); }
         window_matrix store(A, dextents<int32_t, 2>(32, 64));
         attended.store(store);
       }
@@ -267,9 +263,7 @@ enum NeuralRenderingMatrixWindowBlock {
         if (y < 0 || y >= int(height) || x < 0 || x >= int(width)) { continue; }
         half4 value = X4[i] + F4[i] * attentionCosine4[i % 8];
         if (publish) {
-          value = half4(
-            half(float(mlxdlss_e4m3(value.x))), half(float(mlxdlss_e4m3(value.y))),
-            half(float(mlxdlss_e4m3(value.z))), half(float(mlxdlss_e4m3(value.w))));
+          value = mlxdlss_e4m3_half(value);
         }
         output4[(uint(y) * width + uint(x)) * 8 + i % 8] = value;
       }
@@ -311,9 +305,7 @@ enum NeuralRenderingMatrixWindowBlock {
         const int y = rowY0 + int(token / 8), x = colX0 + int(token % 8);
         if (y < 0 || y >= int(height) || x < 0 || x >= int(width)) { continue; }
         half4 value = X4[i];
-        full4[(uint(y) * width + uint(x)) * 8 + i % 8] = half4(
-          half(float(mlxdlss_e4m3(value.x))), half(float(mlxdlss_e4m3(value.y))),
-          half(float(mlxdlss_e4m3(value.z))), half(float(mlxdlss_e4m3(value.w))));
+        full4[(uint(y) * width + uint(x)) * 8 + i % 8] = mlxdlss_e4m3_half(value);
       }
       {
         // 16 pooled pixels of 8 half4 each: one per thread.
@@ -326,9 +318,7 @@ enum NeuralRenderingMatrixWindowBlock {
           sum = sum + X4[(first + 8) * 8 + piece];
           sum = sum + X4[(first + 9) * 8 + piece];
           half4 mean = sum * half4(0.25h);
-          pooled4[((uint(y) / 2) * (width / 2) + uint(x) / 2) * 8 + piece] = half4(
-            half(float(mlxdlss_e4m3(mean.x))), half(float(mlxdlss_e4m3(mean.y))),
-            half(float(mlxdlss_e4m3(mean.z))), half(float(mlxdlss_e4m3(mean.w))));
+          pooled4[((uint(y) / 2) * (width / 2) + uint(x) / 2) * 8 + piece] = mlxdlss_e4m3_half(mean);
         }
       }
       """#
@@ -381,7 +371,7 @@ enum NeuralRenderingMatrixWindowBlock {
       """#
 
   private static let header = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
-    + NeuralRenderingTransformerOperations.e4m3MetalHeaderText
+    + NeuralRenderingTransformerOperations.e4m3MatrixMetalHeaderText
   private static let blockInputs = [
     "expansion", "projection", "feedForwardCosine", "qkvWeight",
     "attentionScale", "attentionBias", "attentionProjection", "attentionCosine", "params",

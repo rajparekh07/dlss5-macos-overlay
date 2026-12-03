@@ -1560,6 +1560,60 @@ enum NeuralRenderingTransformerOperations {
   static var e4m3MetalHeaderText: String { fastE4M3Enabled ? fastE4M3MetalHeader : e4m3MetalHeader }
   static var e4m3ReferenceMetalHeaderText: String { e4m3MetalHeader }
   static var e4m3FastMetalHeaderText: String { fastE4M3MetalHeader }
+  /// The matrix-unit kernels publish through `mlxdlss_e4m3_half` (any half) and
+  /// `mlxdlss_e4m3_unit` (non-negative, at most 448, not NaN): the same values as
+  /// `half(float(mlxdlss_e4m3(value)))` for every half, from about ten and five
+  /// operations instead of sixteen (the E4M3 publications were about a third of
+  /// the 32-channel window block). `MLXDLSS_MATRIX_E4M3=0` (or the reference
+  /// float path) routes them through `mlxdlss_e4m3` again.
+  nonisolated(unsafe) static var matrixE4M3Enabled: Bool =
+    ProcessInfo.processInfo.environment["MLXDLSS_MATRIX_E4M3"] != "0"
+  static var e4m3MatrixMetalHeaderText: String {
+    e4m3MetalHeaderText + "\n"
+      + (fastE4M3Enabled && matrixE4M3Enabled ? matrixE4M3Functions : matrixE4M3ReferenceFunctions)
+  }
+  static var e4m3MatrixFunctionsText: String { matrixE4M3Functions }
+
+  private static let matrixE4M3Functions = #"""
+    // Round to the E4M3 grid by adding and removing 1.5 * 2^(e + 7), where e is the
+    // exponent of the saturated magnitude (at least -6): the sum's unit in the last
+    // place is then 2^(e - 3), three mantissa bits below the value's leading bit
+    // (2^-9 in the E4M3 subnormal range), so the half addition rounds to nearest
+    // even at exactly the E4M3 grid and the subtraction is exact. Saturates at 448;
+    // NaN publishes +448, like the float path.
+    inline half mlxdlss_e4m3_half(half value) {
+      const ushort bits = as_type<ushort>(value);
+      const half magnitude = fmin(abs(value), 448.0h);
+      const ushort exponent = as_type<ushort>(magnitude) & ushort(0x7C00);
+      const half bias = as_type<half>(ushort(max(exponent, ushort(0x2400)) + ushort(0x1E00)));
+      const half rounded = (magnitude + bias) - bias;
+      const ushort sign = (bits & ushort(0x7FFF)) > ushort(0x7C00) ? ushort(0) : ushort(bits & ushort(0x8000));
+      return as_type<half>(ushort(as_type<ushort>(rounded) | sign));
+    }
+    inline half4 mlxdlss_e4m3_half(half4 value) {
+      return half4(mlxdlss_e4m3_half(value.x), mlxdlss_e4m3_half(value.y),
+        mlxdlss_e4m3_half(value.z), mlxdlss_e4m3_half(value.w));
+    }
+    // Non-negative values of at most 448 (probabilities).
+    inline half mlxdlss_e4m3_unit(half value) {
+      const ushort exponent = as_type<ushort>(value) & ushort(0x7C00);
+      const half bias = as_type<half>(ushort(max(exponent, ushort(0x2400)) + ushort(0x1E00)));
+      return (value + bias) - bias;
+    }
+    inline half4 mlxdlss_e4m3_unit(half4 value) {
+      return half4(mlxdlss_e4m3_unit(value.x), mlxdlss_e4m3_unit(value.y),
+        mlxdlss_e4m3_unit(value.z), mlxdlss_e4m3_unit(value.w));
+    }
+    """#
+  private static let matrixE4M3ReferenceFunctions = #"""
+    inline half mlxdlss_e4m3_half(half value) { return half(float(mlxdlss_e4m3(value))); }
+    inline half4 mlxdlss_e4m3_half(half4 value) {
+      return half4(mlxdlss_e4m3_half(value.x), mlxdlss_e4m3_half(value.y),
+        mlxdlss_e4m3_half(value.z), mlxdlss_e4m3_half(value.w));
+    }
+    inline half mlxdlss_e4m3_unit(half value) { return mlxdlss_e4m3_half(value); }
+    inline half4 mlxdlss_e4m3_unit(half4 value) { return mlxdlss_e4m3_half(value); }
+    """#
 
   private static let e4m3MetalHeader = #"""
     struct mlxdlss_e4m3 {

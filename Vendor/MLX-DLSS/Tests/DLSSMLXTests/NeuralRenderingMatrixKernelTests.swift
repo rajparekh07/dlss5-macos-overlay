@@ -15,6 +15,36 @@ final class NeuralRenderingMatrixKernelTests: XCTestCase {
     return (delta.mean().item(Float.self), (delta .== 0).asType(.float32).mean().item(Float.self))
   }
 
+  func testMatrixE4M3PublicationIsBitExactForEveryHalf() throws {
+    typealias Ops = NeuralRenderingTransformerOperations
+    let header = Ops.e4m3ReferenceMetalHeaderText + "\n" + Ops.e4m3MatrixFunctionsText
+    let kernel = MLXFast.metalKernel(
+      name: "mlxdlss_test_matrix_e4m3_exhaustive", inputNames: ["input"], outputNames: ["mismatch"],
+      source: #"""
+        const uint i = thread_position_in_grid.x;
+        if (i >= 65536) { return; }
+        const half h = as_type<half>(ushort(input[i]));
+        const ushort reference = as_type<ushort>(half(float(mlxdlss_e4m3(float(h)))));
+        uint result = uint(as_type<ushort>(mlxdlss_e4m3_half(h)) != reference);
+        const half4 four = mlxdlss_e4m3_half(half4(h, -h, h, h));
+        result += 2u * uint(as_type<ushort>(four.x) != reference);
+        // The unit variant covers non-negative values up to 448 (and no NaN).
+        if ((i & 0x8000u) == 0u && h <= 448.0h) {
+          result += 4u * uint(as_type<ushort>(mlxdlss_e4m3_unit(h)) != reference);
+          result += 8u * uint(as_type<ushort>(mlxdlss_e4m3_unit(half4(h)).w) != reference);
+        }
+        mismatch[i] = result;
+        """#,
+      header: header)
+    let input = MLXArray((0..<65536).map { UInt32($0) })
+    let out = kernel([input], grid: (65536, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[65536]],
+      outputDTypes: [.uint32])[0]
+    eval(out)
+    let values = out.asArray(UInt32.self)
+    let bad = values.enumerated().filter { $0.element != 0 }
+    XCTAssertTrue(bad.isEmpty, "mismatches at \(bad.prefix(8).map { (String($0.offset, radix: 16), $0.element) })")
+  }
+
   func testWindowBlockMatchesTheSIMDGroupKernelToRounding() throws {
     try XCTSkipUnless(NeuralRenderingMatrixWindowBlock.isSupported, "needs a GPU with matrix units")
     MLXRandom.seed(3)

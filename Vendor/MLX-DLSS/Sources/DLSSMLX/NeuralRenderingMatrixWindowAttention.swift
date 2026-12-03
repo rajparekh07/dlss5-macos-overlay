@@ -85,9 +85,7 @@ enum NeuralRenderingMatrixWindowAttention {
           value *= R[part * 64 + token];
           if (part == 0) { value *= scale; }
         }
-        P4[i] = half4(
-          half(float(mlxdlss_e4m3(value.x))), half(float(mlxdlss_e4m3(value.y))),
-          half(float(mlxdlss_e4m3(value.z))), half(float(mlxdlss_e4m3(value.w))));
+        P4[i] = mlxdlss_e4m3_half(value);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -133,9 +131,7 @@ enum NeuralRenderingMatrixWindowAttention {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint i = tid; i < 1024; i += 128) {
         half4 probability = S4[i] * R[i / 16];
-        S4[i] = half4(
-          half(float(mlxdlss_e4m3(probability.x))), half(float(mlxdlss_e4m3(probability.y))),
-          half(float(mlxdlss_e4m3(probability.z))), half(float(mlxdlss_e4m3(probability.w))));
+        S4[i] = mlxdlss_e4m3_unit(probability);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -148,7 +144,7 @@ enum NeuralRenderingMatrixWindowAttention {
         auto attended = product.get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
         for (ushort i = 0; i < attended.get_capacity(); ++i) { attended[i] = 0.0h; }
         product.run(left, right, attended);
-        for (ushort i = 0; i < attended.get_capacity(); ++i) { attended[i] = half(float(mlxdlss_e4m3(attended[i]))); }
+        for (ushort i = 0; i < attended.get_capacity(); ++i) { attended[i] = mlxdlss_e4m3_half(attended[i]); }
         window_matrix store(P, dextents<int32_t, 2>(32, 64), strides);
         attended.store(store);
       }
@@ -161,7 +157,7 @@ enum NeuralRenderingMatrixWindowAttention {
       }
       """#,
     header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
-      + NeuralRenderingTransformerOperations.e4m3MetalHeaderText
+      + NeuralRenderingTransformerOperations.e4m3MatrixMetalHeaderText
   )
 
   /// E4M3-published attended values `[1, H, W, channels]` for projected rows
