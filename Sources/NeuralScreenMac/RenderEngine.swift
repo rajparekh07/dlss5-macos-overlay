@@ -80,6 +80,8 @@ actor RenderEngine {
     private var lastCapture: CVPixelBuffer?
     private var lastOutput: CVPixelBuffer?
     private var lastSplit: Float = 0
+    /// Presentation-only settings the last output was drawn with; a change redraws a repeated capture.
+    private var lastLook: [Bool] = []
     private var residualArrived = false
     /// Smooth Motion already tracks the scene between network frames, so the
     /// network takes its motion from there instead of estimating it again.
@@ -366,8 +368,9 @@ actor RenderEngine {
                 if fixedNetworkLatencyFrames != nil, let job { await job.task.value }
             }
             presentedFrames += 1
-            // Only a residual that arrived since, or a moved split, changes the output.
-            guard residualArrived || settings.split != lastSplit else {
+            // Only a residual that arrived since, a tone glide still in progress, a moved
+            // split or a changed presentation setting changes the output.
+            guard residualArrived || presenter.isGliding || settings.split != lastSplit || look(settings) != lastLook else {
                 return RenderedFrame(pixels: shown, capturedAt: frame.capturedAt,
                     milliseconds: (ProcessInfo.processInfo.systemUptime - begin) * 1000,
                     processingSize: work, neural: true, smooth: statistics(for: frame, repeated: true, duplicate: true),
@@ -397,11 +400,15 @@ actor RenderEngine {
         }
         var output = try await presenter.reproject(original: frame.pixels, split: settings.split)
         if settings.studentModel { output = try await student.enhance(original: frame.pixels, smooth: output, split: settings.split) }
-        lastOutput = output; lastSplit = settings.split; residualArrived = false
+        lastOutput = output; lastSplit = settings.split; lastLook = look(settings); residualArrived = false
         return RenderedFrame(pixels: output, capturedAt: frame.capturedAt,
             milliseconds: (ProcessInfo.processInfo.systemUptime - begin) * 1000,
             processingSize: work, neural: true, smooth: statistics(for: frame, duplicate: duplicate, flow: flow),
             captureID: frame.id)
+    }
+
+    private func look(_ settings: RenderSettings) -> [Bool] {
+        [settings.toneGlide, settings.ambiguityRejection, settings.studentModel]
     }
 
     /// Diagnostics: GPU and wall milliseconds per Smooth Motion stage since the presenter was created.

@@ -94,6 +94,8 @@ final class SmoothPresenter {
     /// arrived residual moves from what was on screen to its own; 0 shows it at once.
     var glideFrames = 0
     private var glideRemaining = 0
+    /// A new residual's tone is still easing in; repeated captures must keep drawing until it ends.
+    var isGliding: Bool { glideRemaining > 0 && lastShown != nil }
     private var glideLength = 0
     /// Suppress the sharp residual where well-matching candidates disagree.
     var ambiguityRejection = false

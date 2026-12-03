@@ -204,8 +204,9 @@ final class AppModel: ObservableObject {
     private func syncOverlay() {
         let wanted = overlayEnabled && running && sourceVisible && hasFrame
         if wanted {
-            overlay.show(bounds: activeBounds)
+            // Present the current frame first so the panel never shows the one it hid with.
             sink.setOverlayActive(true)
+            overlay.show(bounds: activeBounds)
         } else {
             sink.setOverlayActive(false)
             overlay.hide()
@@ -267,6 +268,8 @@ final class AppModel: ObservableObject {
         await engine.finish()
         if recording { await stopRecording() }
         await finishRawRecording()
+        // A raw recording is started only by an explicit choice, never by the next Start.
+        settings.recordRawFrames = false
         let log = closeTelemetry()
         endActivity()
         status = "Stopped." + (rawStatus.map { " " + $0 + "." } ?? "") + (log.map { " Telemetry: \($0)." } ?? "")

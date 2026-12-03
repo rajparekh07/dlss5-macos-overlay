@@ -49,6 +49,7 @@ final class TelemetryLog: @unchecked Sendable {
     private let queue = DispatchQueue(label: "neuralscreen.telemetry", qos: .utility)
     private var origin: Double?
     private var buffer = ""
+    private var failed = false
 
     init(directory: URL = TelemetryLog.defaultDirectory, description: String) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -78,7 +79,9 @@ final class TelemetryLog: @unchecked Sendable {
 
     private func flush() {
         guard !buffer.isEmpty else { return }
-        handle.write(Data(buffer.utf8)); buffer = ""
+        // A write error (disk full) ends the log instead of raising an exception.
+        if !failed { do { try handle.write(contentsOf: Data(buffer.utf8)) } catch { failed = true } }
+        buffer = ""
     }
 
     func close() {

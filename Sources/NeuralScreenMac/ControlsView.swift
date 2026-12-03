@@ -83,12 +83,9 @@ struct LiveControlsView: View {
                             VStack(alignment: .leading, spacing: 10) {
                                 Toggle("Tone Glide", isOn: $model.settings.toneGlide)
                                     .help("When a new neural frame arrives, ease its broad tone in over two captures instead of switching at once. Fine detail still appears immediately.")
-                                Toggle("Ambiguity Guard", isOn: $model.settings.ambiguityRejection)
-                                    .help("Where two clearly different motions fit equally well, usually at the edge of a moving object, show only the soft part of the enhancement there, to avoid doubled edges. Off by default: on the test clips it changed nothing measurable overall and partly flagged static HUD text.")
-                                Picker("Motion Estimator", selection: $model.settings.motionEstimator) {
-                                    Text("VideoToolbox").tag(MotionEstimator.videoToolbox)
-                                    Text("DIS (CPU)").tag(MotionEstimator.dis)
-                                }.help("VideoToolbox optical flow runs on the GPU. DIS runs on the CPU; it tracks real game footage more closely and leaves the GPU to the network.")
+                                // Ambiguity Guard and the DIS motion estimator stay available to the
+                                // diagnostics (--variants, --estimator) but are not offered here: round-3
+                                // validation measured no gain from either.
                                 Text("Residual age is how old the neural frame on screen is. Smaller processing sizes refresh it more often.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }.padding(4)
@@ -109,7 +106,7 @@ struct LiveControlsView: View {
                     // Student Model: offered only once a weights file is installed (StudentModel.swift).
                     if model.settings.smoothMotion && StudentFiles.available {
                         Toggle("Student Model", isOn: $model.settings.studentModel)
-                            .help("Enhance every captured frame at full resolution with the small model trained from NR on your own raw recordings. The network keeps running and corrects it.")
+                            .help("Enhance every captured frame at full resolution with the small model trained from NR on your own raw recordings. Refiner weights also use the network's latest result; plain weights replace it, and the network still runs.")
                     }
                     Text("Smooth Motion displays at the capture rate; the network refreshes behind it. Clicks pass through the overlay. ⌥⌘0 stops processing. ⌥⌘1 toggles the overlay.")
                         .font(.caption).foregroundStyle(.secondary)

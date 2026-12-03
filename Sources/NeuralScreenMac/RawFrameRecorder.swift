@@ -16,7 +16,7 @@ import ScreenCore
 /// `capture_time_s` is seconds since the session's first submitted capture.
 /// Capture never waits for disk: the capture queue only retains the buffer;
 /// a serial queue converts it to RGB (releasing the capture buffer within a few
-/// milliseconds) and skips repeats, and PNG encoding runs on up to three
+/// milliseconds) and skips repeats, and PNG encoding runs on up to six
 /// threads. Past the in-flight and memory limits, frames are dropped and counted.
 final class RawFrameRecorder: @unchecked Sendable {
     static var defaultRoot: URL {
@@ -72,7 +72,9 @@ final class RawFrameRecorder: @unchecked Sendable {
         csv = try FileHandle(forWritingTo: csvURL)
         csv.seekToEndOfFile()
         encodeQueue = OperationQueue()
-        encodeQueue.maxConcurrentOperationCount = 3
+        // A 2880x1620 frame takes about 63 ms to encode (M5 Pro), so a 30 FPS game
+        // at Native capture size needs at least two threads; six leave headroom.
+        encodeQueue.maxConcurrentOperationCount = min(6, max(3, ProcessInfo.processInfo.activeProcessorCount / 3))
         encodeQueue.qualityOfService = .utility
         self.processingLongEdge = processingLongEdge
     }
@@ -114,7 +116,8 @@ final class RawFrameRecorder: @unchecked Sendable {
         let index = nextIndex; nextIndex += 1
         lock.unlock()
         let processingWidth = FrameSize(width, height).processing(longEdge: processingLongEdge()).width
-        csv.write(Data(String(format: "%d,%.6f,%d,%d,%d\n", index, time, width, height, processingWidth).utf8))
+        do { try csv.write(contentsOf: Data(String(format: "%d,%.6f,%d,%d,%d\n", index, time, width, height, processingWidth).utf8)) }
+        catch { lock.lock(); if failure == nil { failure = "Could not write frames.csv: \(error.localizedDescription)" }; lock.unlock() }
         let url = framesDirectory.appendingPathComponent(String(format: "%06d.png", index))
         let picture = UncheckedBytes(bytes: rgb)
         encodeQueue.addOperation {
@@ -133,21 +136,23 @@ final class RawFrameRecorder: @unchecked Sendable {
                                 space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
                                 provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
             let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
-        CGImageDestinationAddImage(destination, image, nil)
+        // A single "up" filter instead of adaptive filtering: about 1.7x faster to
+        // encode for about 8% larger files, still lossless.
+        let options = [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGCompressionFilter: IMAGEIO_PNG_FILTER_UP]] as CFDictionary
+        CGImageDestinationAddImage(destination, image, options)
         return CGImageDestinationFinalize(destination)
     }
 
     /// Stops taking frames, writes out what is queued and returns (written, dropped, failure).
     func finish() async -> (written: Int, dropped: Int, failure: String?) {
-        lock.lock(); finished = true; lock.unlock()
+        lock.withLock { finished = true }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             convertQueue.async {
                 self.encodeQueue.addBarrierBlock { continuation.resume() }
             }
         }
         try? csv.close()
-        lock.lock(); defer { lock.unlock() }
-        return (writtenCount, droppedCount, failure)
+        return lock.withLock { (writtenCount, droppedCount, failure) }
     }
 }
 
