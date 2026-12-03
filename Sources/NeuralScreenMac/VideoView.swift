@@ -116,7 +116,7 @@ struct ProcessingSettingsView: View {
                     settings.structure = profile == "neutral" ? 0 : 1
                 }
                 Picker("Processing Size", selection: $settings.processingLongEdge) {
-                    ForEach([320, 384, 512, 640, 768, 960, 1280, 1920], id: \.self) { Text("\($0) px").tag($0) }
+                    ForEach([320, 384, 512, 640, 768, 960, 1024, 1280, 1472, 1600, 1920], id: \.self) { Text("\($0) px").tag($0) }
                 }
                 Text("Processing frame’s longest edge. Output keeps the original resolution.").font(.caption).foregroundStyle(.secondary)
                 control("Intensity", $settings.intensity, 0...2)
