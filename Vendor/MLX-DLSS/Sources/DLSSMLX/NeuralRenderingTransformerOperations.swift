@@ -3037,23 +3037,33 @@ enum NeuralRenderingTransformerOperations {
     let channels = shape[3]
     precondition(feedForwardProjectionWeight.shape == [channels, channels])
 
-    // The group MLP runs as batched matmuls in both execution modes; the
-    // `fusedFeedForward` flag selects the fused window attention core.
-    let feedForwardInput = splitGroupFeedForward(
-      input,
-      firstProjectionWeight: firstProjectionWeight,
-      expandWeight: expandWeight,
-      projectWeight: projectWeight
-    )
-    let feedForwardBranch = matmul(
-      feedForwardInput,
-      feedForwardProjectionWeight
-    )
-    let feedForwardOutput = cosineResidual(
-      skip: input,
-      branch: feedForwardBranch,
-      cosine: feedForwardCosine
-    )
+    let feedForwardOutput: MLXArray
+    if fusedFeedForward, NeuralRenderingMatrixSplitFeedForward.applies(input),
+      expandWeight.shape == [8, 64, 256], projectWeight.shape == [8, 256, 64]
+    {
+      // The whole feed-forward and its residual in one matrix-unit kernel.
+      feedForwardOutput = NeuralRenderingMatrixSplitFeedForward.apply(
+        input, firstProjection: firstProjectionWeight, expand: expandWeight, project: projectWeight,
+        outputProjection: feedForwardProjectionWeight, cosine: feedForwardCosine)
+    } else {
+      // The group MLP runs as batched matmuls in both execution modes; the
+      // `fusedFeedForward` flag selects the fused window attention core.
+      let feedForwardInput = splitGroupFeedForward(
+        input,
+        firstProjectionWeight: firstProjectionWeight,
+        expandWeight: expandWeight,
+        projectWeight: projectWeight
+      )
+      let feedForwardBranch = matmul(
+        feedForwardInput,
+        feedForwardProjectionWeight
+      )
+      feedForwardOutput = cosineResidual(
+        skip: input,
+        branch: feedForwardBranch,
+        cosine: feedForwardCosine
+      )
+    }
     let attentionBranch = windowAttention(
       feedForwardOutput,
       qkvWeight: qkvWeight,

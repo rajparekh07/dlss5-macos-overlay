@@ -208,6 +208,29 @@ final class NeuralRenderingMatrixKernelTests: XCTestCase {
     }
   }
 
+  func testSplitFeedForwardMatchesThePerOperationPath() throws {
+    try XCTSkipUnless(NeuralRenderingMatrixWindowBlock.isSupported, "needs a GPU with matrix units")
+    let previous = NeuralRenderingMatrixWindowBlock.isEnabled
+    NeuralRenderingMatrixWindowBlock.isEnabled = true
+    defer { NeuralRenderingMatrixWindowBlock.isEnabled = previous }
+    MLXRandom.seed(17)
+    typealias Ops = NeuralRenderingTransformerOperations
+    for (height, width) in [(4, 4), (5, 7), (9, 12)] {
+      let input = Ops.e4m3RoundTrip(normal([1, height, width, 512], scale: 0.5))
+      let first = normal([512, 512], scale: 0.05), expand = normal([8, 64, 256], scale: 0.15)
+      let project = normal([8, 256, 64], scale: 0.08), output = normal([512, 512], scale: 0.05)
+      let cosine = MLXRandom.uniform(low: 0.5, high: 1.0, [512]).asType(.float16)
+      let separate = Ops.cosineResidual(skip: input,
+        branch: matmul(Ops.splitGroupFeedForward(input, firstProjectionWeight: first, expandWeight: expand,
+          projectWeight: project), output), cosine: cosine)
+      let fused = NeuralRenderingMatrixSplitFeedForward.apply(input, firstProjection: first, expand: expand,
+        project: project, outputProjection: output, cosine: cosine)
+      XCTAssertEqual(fused.shape, separate.shape)
+      // Float accumulation in both; a different summation order may round a rare value the other way.
+      XCTAssertGreaterThan(difference(fused, separate).equal, 0.99, "\(height)x\(width)")
+    }
+  }
+
   func testWindowAttentionMatchesTheSIMDGroupKernel() throws {
     try XCTSkipUnless(NeuralRenderingMatrixWindowBlock.isSupported, "needs a GPU with matrix units")
     MLXRandom.seed(9)
