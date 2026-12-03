@@ -55,7 +55,7 @@ enum NeuralRenderingMatrixFeedForward {
             half clamped = clamp(value, half(-4.0), half(4.0));
             half linear = fma(abs(clamped), half(-0.055908203125), half(0.447265625));
             half gate = fma(clamped, linear, half(0.89453125));
-            hidden[i] = half(float(mlxdlss_e4m3(value * gate)));
+            hidden[i] = mlxdlss_e4m3_half(value * gate);
           }
           local_matrix store(hiddenStore, dextents<int32_t, 2>(128, TOKENS));
           hidden.store(store);
@@ -69,7 +69,7 @@ enum NeuralRenderingMatrixFeedForward {
           auto projected = product.template get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
           for (ushort i = 0; i < projected.get_capacity(); ++i) { projected[i] = 0.0h; }
           product.run(left, right, projected);
-          for (ushort i = 0; i < projected.get_capacity(); ++i) { projected[i] = half(float(mlxdlss_e4m3(projected[i]))); }
+          for (ushort i = 0; i < projected.get_capacity(); ++i) { projected[i] = mlxdlss_e4m3_half(projected[i]); }
           local_matrix store(projectedStore + group * 32, dextents<int32_t, 2>(32, TOKENS), channelStrides);
           projected.store(store);
         }
@@ -93,15 +93,13 @@ enum NeuralRenderingMatrixFeedForward {
         for (uint i = tid; i < TOKENS * 16; i += threads) {
           const uint at = (i / 16) * (CHANNELS / 4) + column / 4 + i % 16;
           half4 value = hiddenStore4[i] + tokens4[at] * cosine4[column / 4 + i % 16];
-          output4[at] = half4(
-            half(float(mlxdlss_e4m3(value.x))), half(float(mlxdlss_e4m3(value.y))),
-            half(float(mlxdlss_e4m3(value.z))), half(float(mlxdlss_e4m3(value.w))));
+          output4[at] = mlxdlss_e4m3_half(value);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
       """#,
     header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
-      + NeuralRenderingTransformerOperations.e4m3MetalHeaderText
+      + NeuralRenderingTransformerOperations.e4m3MatrixMetalHeaderText
   )
 
   /// `E4M3(branchedFeedForward(input) + input · cosine)` for `[1, H, W, C]` half input.
