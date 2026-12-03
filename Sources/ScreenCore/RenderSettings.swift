@@ -68,6 +68,9 @@ public struct RenderSettings: Codable, Equatable, Sendable {
     /// Model when its weights file is installed (see scripts/student). Off by
     /// default: it needs weights trained on raw frames of the game being played.
     public var studentModel = false
+    /// Realtime: the overlay fills the screen the source window is on (aspect kept,
+    /// black bars) instead of covering only the window. Presentation only.
+    public var fullscreenOutput = false
     public init() {}
     /// Settings saved by an earlier build lack newer keys; keep the saved values
     /// and take defaults for the rest instead of discarding the whole record.
@@ -94,6 +97,7 @@ public struct RenderSettings: Codable, Equatable, Sendable {
         ambiguityRejection = (try? values.decodeIfPresent(Bool.self, forKey: .ambiguityRejection)) ?? defaults.ambiguityRejection
         motionEstimator = (try? values.decodeIfPresent(MotionEstimator.self, forKey: .motionEstimator)) ?? defaults.motionEstimator
         studentModel = (try? values.decodeIfPresent(Bool.self, forKey: .studentModel)) ?? defaults.studentModel
+        fullscreenOutput = (try? values.decodeIfPresent(Bool.self, forKey: .fullscreenOutput)) ?? defaults.fullscreenOutput
     }
     public mutating func sanitize() {
         processingLongEdge = min(1920, max(320, processingLongEdge))

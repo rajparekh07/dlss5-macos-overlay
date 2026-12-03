@@ -101,6 +101,7 @@ Start with **Natural**, **512 px** and **30 FPS**, click **Start**, then enable
 **Overlay On / Off**. Windowed or borderless mode is preferred for initial testing.
 
 - **⌥⌘1** — show or hide the overlay.
+- **⌥⌘F** — Fullscreen Output: fill the screen with the processed image (aspect kept, black bars), above the menu bar and Dock; the game window keeps focus underneath.
 - **⌥⌘0** — stop processing or cancel video export.
 - **DLSS → Show Controls** — return to the settings.
 

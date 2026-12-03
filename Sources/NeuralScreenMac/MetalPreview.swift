@@ -97,9 +97,24 @@ final class DesktopOverlay {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isReleasedWhenClosed = false
     }
-    func show(bounds: CGRect) {
+    private var fullscreen = false
+    /// Covers the source window, or with `fullscreen` the whole screen it is on,
+    /// above the menu bar and Dock. The panel never takes focus or clicks, so the
+    /// source app keeps its keyboard and controller input either way.
+    func show(bounds: CGRect, fullscreen: Bool) {
         let desktopTop = CGDisplayBounds(CGMainDisplayID()).height
-        let frame = NSRect(x: bounds.minX, y: desktopTop - bounds.maxY, width: bounds.width, height: bounds.height)
+        let window = NSRect(x: bounds.minX, y: desktopTop - bounds.maxY, width: bounds.width, height: bounds.height)
+        var frame = window
+        if fullscreen {
+            let middle = NSPoint(x: window.midX, y: window.midY)
+            frame = (NSScreen.screens.first { $0.frame.contains(middle) } ?? NSScreen.main)?.frame ?? window
+        }
+        if fullscreen != self.fullscreen {
+            self.fullscreen = fullscreen
+            panel.level = fullscreen ? NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1) : .floating
+            if fullscreen { renderer.setBackground(red: 0, green: 0, blue: 0) }
+            else { renderer.setBackground(red: 0.025, green: 0.03, blue: 0.04) }
+        }
         if panel.frame != frame { panel.setFrame(frame, display: false) }
         if !panel.isVisible { panel.orderFrontRegardless() }
     }

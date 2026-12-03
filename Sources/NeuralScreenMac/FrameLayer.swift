@@ -19,6 +19,7 @@ final class FrameLayerRenderer: @unchecked Sendable {
     private var latest: (pixels: CVPixelBuffer, id: UInt64)?
     private var scheduled = false
     private var drawableSize = CGSize.zero
+    private var background = MTLClearColorMake(0.025, 0.03, 0.04, 1)
     /// Called on a Metal thread with the frame's capture ID and the host time it appeared.
     var onPresented: (@Sendable (UInt64, Double) -> Void)?
 
@@ -45,6 +46,12 @@ final class FrameLayerRenderer: @unchecked Sendable {
         layer.isOpaque = true
         layer.backgroundColor = CGColor(red: 0.025, green: 0.03, blue: 0.04, alpha: 1)
         layer.allowsNextDrawableTimeout = true
+    }
+
+    /// Colour around the picture when its aspect differs from the layer's (black for full screen).
+    func setBackground(red: Double, green: Double, blue: Double) {
+        lock.lock(); background = MTLClearColorMake(red, green, blue, 1); lock.unlock()
+        layer.backgroundColor = CGColor(red: red, green: green, blue: blue, alpha: 1)
     }
 
     /// Main thread: the layer's size in pixels changed.
@@ -102,7 +109,7 @@ final class FrameLayerRenderer: @unchecked Sendable {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.025, 0.03, 0.04, 1)
+        lock.lock(); pass.colorAttachments[0].clearColor = background; lock.unlock()
         pass.colorAttachments[0].storeAction = .store
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
         let target = CGSize(width: drawable.texture.width, height: drawable.texture.height)

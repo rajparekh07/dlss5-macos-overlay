@@ -17,6 +17,7 @@
 - Processing Size adds 1024, 1472 and 1600 px.
 - Smooth Motion: Tone Glide (on by default) eases the broad tone of a new neural frame in over two captures, repeated captures included. An Ambiguity Guard and a CPU DIS motion estimator are available to the diagnostics only; neither measured better than the default.
 - Student Model (off; shown only when weights are installed): a small Metal bilateral-grid model, about 1 ms per 1080p frame, distilled from NR. `--export-teacher`, `--student-test`, `--student-apply` and `scripts/student/` record, train and check it.
+- Fullscreen Output (⌥⌘F): the overlay fills the screen the source window is on, aspect kept with black bars, above the menu bar and Dock; the source keeps keyboard and controller focus.
 - Record Raw Frames encodes PNGs about 1.7x faster on up to six threads and is cleared on Stop.
 - System audio is captured only while recording with audio; capture runs as a latency-critical activity.
 - Diagnostics: `--smooth-test` reports low/high-pass error, moving-edge error, the landing step and error by residual age, and adds `--variants`, `--dump-masks`, `--flow-eval`.

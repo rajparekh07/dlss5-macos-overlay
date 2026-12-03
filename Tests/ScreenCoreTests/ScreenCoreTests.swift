@@ -106,6 +106,7 @@ final class ScreenCoreTests: XCTestCase {
         let legacy = #"{"profile":"natural","smoothMotion":true,"matrixUnits":true,"processingLongEdge":1920}"#
         let settings = try JSONDecoder().decode(RenderSettings.self, from: Data(legacy.utf8))
         XCTAssertFalse(settings.studentModel); XCTAssertTrue(settings.smoothMotion)
+        XCTAssertFalse(settings.fullscreenOutput)
         XCTAssertFalse(RenderSettings().studentModel)
         var enabled = settings; enabled.studentModel = true
         XCTAssertEqual(try JSONDecoder().decode(RenderSettings.self, from: JSONEncoder().encode(enabled)), enabled)

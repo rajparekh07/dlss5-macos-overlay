@@ -25,6 +25,10 @@ final class AppModel: ObservableObject {
             if running && oldValue != settings { capture.receiver?.repeatLatest() }
             if running && oldValue.telemetryLog != settings.telemetryLog { updateTelemetry() }
             if running && oldValue.recordRawFrames != settings.recordRawFrames { Task { await updateRawRecording() } }
+            if oldValue.fullscreenOutput != settings.fullscreenOutput {
+                // Full screen implies the overlay: turning it on while running also shows the overlay.
+                if settings.fullscreenOutput && running && !overlayEnabled { overlayEnabled = true } else { syncOverlay() }
+            }
         }
     }
     @Published var mode: WorkspaceMode = .live { didSet { updatePreviewPolicy() } }
@@ -206,7 +210,7 @@ final class AppModel: ObservableObject {
         if wanted {
             // Present the current frame first so the panel never shows the one it hid with.
             sink.setOverlayActive(true)
-            overlay.show(bounds: activeBounds)
+            overlay.show(bounds: activeBounds, fullscreen: settings.fullscreenOutput)
         } else {
             sink.setOverlayActive(false)
             overlay.hide()

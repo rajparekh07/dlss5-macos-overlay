@@ -97,6 +97,8 @@ struct LiveControlsView: View {
               VStack(alignment: .leading, spacing: 12) {
                     Toggle("Overlay On / Off", isOn: $model.overlayEnabled).disabled(!model.running)
                         .help("Show the processed image over the game. Turn off to keep only the panel preview.")
+                    Toggle("Fullscreen Output", isOn: $model.settings.fullscreenOutput)
+                        .help("Fill the screen the game window is on with the processed image, above the menu bar and Dock, keeping its aspect ratio. The game window stays focused underneath, so keyboard and controller input still reach it. ⌥⌘F toggles it. With a large window, Capture Size → Match Content saves GPU time.")
                     if MLXMatrixUnits.isSupported {
                         Toggle("Matrix Units", isOn: $model.settings.matrixUnits)
                             .help("Run part of the network on this Mac's GPU matrix units. Faster; the result differs from the reference kernels by rounding only. Video export always uses the reference kernels.")
@@ -108,7 +110,7 @@ struct LiveControlsView: View {
                         Toggle("Student Model", isOn: $model.settings.studentModel)
                             .help("Enhance every captured frame at full resolution with the small model trained from NR on your own raw recordings. Refiner weights also use the network's latest result; plain weights replace it, and the network still runs.")
                     }
-                    Text("Smooth Motion displays at the capture rate; the network refreshes behind it. Clicks pass through the overlay. ⌥⌘0 stops processing. ⌥⌘1 toggles the overlay.")
+                    Text("Smooth Motion displays at the capture rate; the network refreshes behind it. Clicks pass through the overlay. ⌥⌘0 stops processing. ⌥⌘1 toggles the overlay. ⌥⌘F toggles full screen.")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button(model.running ? "Stop" : "Start", systemImage: model.running ? "stop.fill" : "play.fill") {
