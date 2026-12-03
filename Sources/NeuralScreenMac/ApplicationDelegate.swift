@@ -19,6 +19,13 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         window.level = .normal
         window.delegate = self
         window.isReleasedWhenClosed = false; window.center()
+        // The live preview draws only while the controls are on screen.
+        NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.model.controlsVisible = self.window.occlusionState.contains(.visible)
+            }
+        }
         installMenus(); showControls()
         hotkeys = GlobalHotkeys { [weak self] id in
             guard let self else { return }

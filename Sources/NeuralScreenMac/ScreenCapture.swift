@@ -20,6 +20,10 @@ final class CaptureReceiver: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
     let onAudio: @Sendable (CMSampleBuffer) -> Void
     private let latestLock = NSLock()
     private var latest: CapturedFrame?
+    private var nextID: UInt64 = 0
+    private var raw: RawFrameRecorder?
+    /// Every complete capture also goes to this recorder (it never blocks).
+    func setRawRecorder(_ recorder: RawFrameRecorder?) { latestLock.lock(); raw = recorder; latestLock.unlock() }
     init(onError: @escaping @Sendable (String) -> Void, onAudio: @escaping @Sendable (CMSampleBuffer) -> Void) {
         self.onError = onError; self.onAudio = onAudio
     }
@@ -37,8 +41,13 @@ final class CaptureReceiver: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
             let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
             let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
             let pixels = sampleBuffer.imageBuffer else { return }
-        let frame = CapturedFrame(pixels: pixels, capturedAt: sampleBuffer.presentationTimeStamp.seconds)
-        latestLock.lock(); latest = frame; frames.yield(frame); latestLock.unlock()
+        latestLock.lock()
+        nextID += 1
+        let frame = CapturedFrame(pixels: pixels, capturedAt: sampleBuffer.presentationTimeStamp.seconds, id: nextID)
+        latest = frame; frames.yield(frame)
+        let raw = self.raw
+        latestLock.unlock()
+        raw?.submit(pixels, capturedAt: frame.capturedAt)
     }
 }
 
@@ -48,6 +57,7 @@ final class ScreenCapture {
     private(set) var receiver: CaptureReceiver?
     private var configuration: SCStreamConfiguration?
     private var contentFilter: SCContentFilter?
+    private var settings = RenderSettings()
 
     static func sources() async throws -> [CaptureSource] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -65,8 +75,11 @@ final class ScreenCapture {
         return displays + windows
     }
 
-    func start(source: CaptureSource, fps: Int, onError: @escaping @Sendable (String) -> Void,
+    /// `settings` gives the capture rate and size; system audio starts off (see `setAudio`).
+    func start(source: CaptureSource, settings: RenderSettings, onError: @escaping @Sendable (String) -> Void,
                onAudio: @escaping @Sendable (CMSampleBuffer) -> Void) async throws -> CaptureReceiver {
+        let fps = settings.captureFPS
+        self.settings = settings
         let filter: SCContentFilter
         if let window = source.window { filter = SCContentFilter(desktopIndependentWindow: window) }
         else if let display = source.display {
@@ -75,15 +88,19 @@ final class ScreenCapture {
             filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
         } else { throw PortError.message("The source is no longer available.") }
         let config = SCStreamConfiguration()
-        config.width = max(2, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()) / 2 * 2)
-        config.height = max(2, Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded()) / 2 * 2)
+        let size = settings.captureSize(points: filter.contentRect.size, scale: Double(filter.pointPixelScale))
+        config.width = size.width; config.height = size.height
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        config.queueDepth = 3
+        // The engine holds up to three captures (in flight, waiting, and the last
+        // one for repeat detection); two more keep ScreenCaptureKit from running dry
+        // while a raw-frame recording converts one.
+        config.queueDepth = 5
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = CGColorSpace.sRGB
         config.showsCursor = false // macOS keeps the real cursor responsive above the overlay.
         config.captureDynamicRange = .SDR
-        config.capturesAudio = true
+        // System audio only while a video recording wants it.
+        config.capturesAudio = false
         config.excludesCurrentProcessAudio = true
         config.sampleRate = 48000; config.channelCount = 2
         config.ignoreShadowsSingleWindow = true
@@ -100,10 +117,16 @@ final class ScreenCapture {
 
     func resize(to frame: CGRect) async throws {
         guard let configuration, let filter = contentFilter, let stream else { return }
-        let w = max(2, Int(frame.width * CGFloat(filter.pointPixelScale)) / 2 * 2)
-        let h = max(2, Int(frame.height * CGFloat(filter.pointPixelScale)) / 2 * 2)
-        guard w != configuration.width || h != configuration.height else { return }
-        configuration.width = w; configuration.height = h
+        let size = settings.captureSize(points: frame.size, scale: Double(filter.pointPixelScale))
+        guard size.width != configuration.width || size.height != configuration.height else { return }
+        configuration.width = size.width; configuration.height = size.height
+        try await stream.updateConfiguration(configuration)
+    }
+
+    /// Turns system-audio capture on for a recording and off afterwards.
+    func setAudio(_ enabled: Bool) async throws {
+        guard let configuration, let stream, configuration.capturesAudio != enabled else { return }
+        configuration.capturesAudio = enabled
         try await stream.updateConfiguration(configuration)
     }
 

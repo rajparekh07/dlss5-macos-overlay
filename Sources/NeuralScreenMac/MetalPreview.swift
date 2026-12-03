@@ -61,24 +61,50 @@ struct MetalPreview: NSViewRepresentable {
     func updateNSView(_ view: MTKView, context: Context) { context.coordinator.display(frame?.pixels) }
 }
 
+/// The live tab's preview: a layer the frame sink draws into directly. The
+/// layer's view is one long-lived instance; SwiftUI only provides a container,
+/// so a recreated container cannot take the layer away from the visible one.
+struct LivePreview: NSViewRepresentable {
+    let view: FrameLayerView
+    func makeNSView(context: Context) -> NSView {
+        let container = NSView()
+        view.removeFromSuperview()
+        view.frame = container.bounds; view.autoresizingMask = [.width, .height]
+        container.addSubview(view)
+        return container
+    }
+    func updateNSView(_ container: NSView, context: Context) {
+        if view.superview !== container {
+            view.removeFromSuperview(); view.frame = container.bounds; container.addSubview(view)
+        }
+    }
+}
+
+/// The click-through panel over the source window. Its position and order change
+/// only when the window moves or the overlay is shown; frames go straight to its
+/// layer from the processing thread.
 @MainActor
 final class DesktopOverlay {
-    private let renderer = MetalPreviewRenderer()
+    let renderer: FrameLayerRenderer
     private let panel: NSPanel
-    init() {
+    init(renderer: FrameLayerRenderer) {
+        self.renderer = renderer
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.contentView = renderer.view
+        panel.contentView = FrameLayerView(renderer: renderer)
         panel.level = .floating
         panel.isOpaque = true; panel.hasShadow = false; panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isReleasedWhenClosed = false
     }
-    func update(frame: RenderedFrame, bounds: CGRect) {
+    func show(bounds: CGRect) {
         let desktopTop = CGDisplayBounds(CGMainDisplayID()).height
-        panel.setFrame(NSRect(x: bounds.minX, y: desktopTop - bounds.maxY,
-                              width: bounds.width, height: bounds.height), display: true)
-        renderer.display(frame.pixels); panel.orderFrontRegardless()
+        let frame = NSRect(x: bounds.minX, y: desktopTop - bounds.maxY, width: bounds.width, height: bounds.height)
+        if panel.frame != frame { panel.setFrame(frame, display: false) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
     }
-    func hide() { panel.orderOut(nil); renderer.display(nil) }
+    func hide() {
+        if panel.isVisible { panel.orderOut(nil) }
+        renderer.present(nil, id: 0)
+    }
 }

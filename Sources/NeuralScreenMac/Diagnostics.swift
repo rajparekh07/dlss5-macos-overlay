@@ -3,6 +3,7 @@ import SwiftUI
 import Foundation
 import CoreVideo
 import AVFoundation
+import ImageIO
 import DLSSMedia
 import DLSSMLX
 import ScreenCore
@@ -76,7 +77,8 @@ enum Diagnostics {
             // can lag behind a grant made while the process was running.
             let capture = ScreenCapture()
             guard let source = try await ScreenCapture.sources().first else { throw PortError.message("No displays available.") }
-            let receiver = try await capture.start(source: source, fps: 15, onError: { print("capture error: \($0)") }, onAudio: { _ in })
+            var captureSettings = RenderSettings(); captureSettings.captureFPS = 15
+            let receiver = try await capture.start(source: source, settings: captureSettings, onError: { print("capture error: \($0)") }, onAudio: { _ in })
             let timeout = Task { try? await Task.sleep(for: .seconds(10)); receiver.frames.finish() }
             let engine = try RenderEngine()
             var settings = RenderSettings()
@@ -133,6 +135,9 @@ enum Diagnostics {
         guard tracks.count == 1, audioTracks.count == 1, duration > 0.25 else { throw PortError.message("Recording validation failed") }
         print("PASS H.264 + AAC recording: \(String(format: "%.3f", duration)) seconds")
 
+        try await checkRawFrames(surfaces: surfaces, size: size, directory: directory)
+        try checkTelemetry(directory: directory)
+
         try await engine.loadModel(modelURL())
         settings.neuralEnabled = true
         settings.temporal = !CommandLine.arguments.contains("--no-temporal")
@@ -177,6 +182,76 @@ enum Diagnostics {
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             .write(to: directory.appendingPathComponent("benchmark.json"))
         print("PASS real MLX/Metal inference: \(String(format: "%.2f", 1000 / average)) FPS, MAE from input \(firstError)")
+    }
+
+    /// The raw-frame recording format: unique frames only, 8-bit RGB PNG without
+    /// alpha at the capture size, the CSV columns and the session keys.
+    private static func checkRawFrames(surfaces: MetalFrames, size: FrameSize, directory: URL) async throws {
+        let root = directory.appendingPathComponent("raw-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let raw = try RawFrameRecorder(root: root, sourceWindow: "self-test", captureFPS: 60, processingWidth: 512,
+                                       processingLongEdge: { 512 })
+        let first = try makePattern(surfaces, size: size, phase: 0)
+        let repeated = try makePattern(surfaces, size: size, phase: 0)
+        let second = try makePattern(surfaces, size: size, phase: 6)
+        for (i, frame) in [first, repeated, second].enumerated() {
+            raw.submit(frame, capturedAt: 100 + Double(i) / 60)
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        let result = await raw.finish()
+        guard result.written == 2, result.dropped == 0, result.failure == nil else {
+            throw PortError.message("Raw frames: expected 2 unique frames, wrote \(result.written), dropped \(result.dropped)")
+        }
+        let rows = try String(contentsOf: raw.directory.appendingPathComponent("frames.csv"), encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        let expectedWidth = size.processing(longEdge: 512).width
+        guard rows.first == "index,capture_time_s,width,height,processing_width", rows.count == 3,
+            rows[1] == "0,0.000000,\(size.width),\(size.height),\(expectedWidth)", rows[2].hasPrefix("1,0.0333") else {
+            throw PortError.message("Raw frames: unexpected frames.csv \(rows)")
+        }
+        let session = try JSONSerialization.jsonObject(with: Data(contentsOf: raw.directory.appendingPathComponent("session.json"))) as? [String: Any]
+        guard Set(session?.keys.map { $0 } ?? []) == ["app_version", "capture_fps", "source_window", "processing_width", "created"] else {
+            throw PortError.message("Raw frames: unexpected session.json \(session ?? [:])")
+        }
+        for (index, expected) in [(0, first), (1, second)] {
+            let url = raw.directory.appendingPathComponent("frames").appendingPathComponent(String(format: "%06d.png", index))
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                properties[kCGImagePropertyHasAlpha] as? Bool != true, properties[kCGImagePropertyDepth] as? Int == 8,
+                properties[kCGImagePropertyColorModel] as? String == (kCGImagePropertyColorModelRGB as String),
+                let image = CGImageSourceCreateImageAtIndex(source, 0, nil), image.width == size.width, image.height == size.height,
+                let data = image.dataProvider?.data as Data? else {
+                throw PortError.message("Raw frames: \(url.lastPathComponent) is not an 8-bit RGB PNG at capture size")
+            }
+            // Lossless: every pixel equals the capture.
+            CVPixelBufferLockBaseAddress(expected, .readOnly); defer { CVPixelBufferUnlockBaseAddress(expected, .readOnly) }
+            let pixels = CVPixelBufferGetBaseAddress(expected)!.assumingMemoryBound(to: UInt8.self)
+            let stride = CVPixelBufferGetBytesPerRow(expected), channels = image.bitsPerPixel / 8
+            for y in Swift.stride(from: 0, to: size.height, by: 7) { for x in Swift.stride(from: 0, to: size.width, by: 5) {
+                let png = y * image.bytesPerRow + x * channels, bgra = y * stride + x * 4
+                guard data[png] == pixels[bgra + 2], data[png + 1] == pixels[bgra + 1], data[png + 2] == pixels[bgra] else {
+                    throw PortError.message("Raw frames: \(url.lastPathComponent) differs from the capture at \(x),\(y)")
+                }
+            } }
+        }
+        print("PASS raw-frame recording: 2 unique of 3 captures, lossless 8-bit RGB PNG, frames.csv and session.json")
+    }
+
+    private static func checkTelemetry(directory: URL) throws {
+        let folder = directory.appendingPathComponent("telemetry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let log = try TelemetryLog(directory: folder, description: "self-test")
+        var record = CaptureRecord(id: 7, capturedAt: 10, unique: true, flowMilliseconds: 1.5, presentMilliseconds: 4,
+            processedAt: 10.01, networkStartedAt: 9.9, networkLandedAt: 9.99, networkMilliseconds: 90,
+            residualAgeMilliseconds: 66.7, droppedCaptures: 0)
+        record.presentedAt = 10.02; record.target = "overlay"
+        log.write(record); log.close()
+        let lines = try String(contentsOf: log.url, encoding: .utf8).split(separator: "\n").map(String.init)
+        guard lines.count == 3, lines[1] + "\n" == TelemetryLog.header,
+            lines[2] == "7,0.000000,1,1.500,4.000,0.010000,0.020000,20.000,overlay,-0.100000,-0.010000,90.000,66.700,0" else {
+            throw PortError.message("Telemetry: unexpected log \(lines)")
+        }
+        print("PASS telemetry log row: capture to presented 20 ms")
     }
 
     private static func checkCaptureGap(engine: RenderEngine, settings: RenderSettings,
