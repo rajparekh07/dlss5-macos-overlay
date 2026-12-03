@@ -163,6 +163,41 @@ final class NeuralRenderingMatrixTimingTests: XCTestCase {
           return value
         }), per: chain)
       }
+      let splitBlock = try NeuralRenderingSplitWindowBlock(weights: weights, blockIndex: 24, fusedFeedForward: true)
+      let splitInput = features((height / 32 + 7) / 8 * 8, (width / 32 + 7) / 8 * 8, channels: 512, seed: 24)
+      report("split block 24 512ch \(splitInput.shape[1])x\(splitInput.shape[2])", milliseconds({
+        var value = splitInput
+        for _ in 0..<chain { value = splitBlock(value) }
+        return value
+      }), per: chain)
+      let globalStage = try NeuralRenderingGlobalStage(weights: weights, preciseAttention: true, fusedOperations: true,
+        compileGraph: true)
+      let globalInput = features(splitInput.shape[1] / 2, splitInput.shape[2] / 2, channels: 1024, seed: 31)
+      report("global stage (8 blocks) 1024ch \(globalInput.shape[1])x\(globalInput.shape[2])", milliseconds({
+        globalStage(globalInput)
+      }))
+      if environment["MLXDLSS_MATRIX_TIMING_SPLIT"] == "1" {
+        let rows = globalInput.shape[1] * globalInput.shape[2]
+        for (k, n) in [(1024, 4096), (4096, 1024), (1024, 3072), (1024, 1024)] {
+          let a = features(1, rows, channels: k, seed: 7), b = features(1, k, channels: n, seed: 8)[0, 0]
+          report("  GEMM \(rows)x\(k)x\(n)", milliseconds({
+            var sum = MLXArray(Float16(0))
+            for _ in 0..<chain { sum = sum + matmul(a + sum, b)[0, 0, 0, 0] }
+            return sum
+          }), per: chain)
+        }
+      }
+      for (index, channels, hidden, heads, scale) in [(66, 32, 128, 1, 2), (62, 64, 224, 2, 4), (56, 128, 384, 4, 8)] {
+        let block = try NeuralRenderingUpsampleBlock(weights: weights, blockIndex: index, channels: channels,
+          hiddenChannels: hidden, headCount: heads, compileBlocks: true)
+        let low = features(height / scale / 2, width / scale / 2, channels: channels * 2, seed: UInt64(index))
+        let skip = features(height / scale, width / scale, channels: channels, seed: UInt64(index + 1))
+        report("upsample block \(index) \(channels)ch \(height / scale)x\(width / scale)", milliseconds({
+          var sum = MLXArray(Float16(0))
+          for _ in 0..<chain { sum = sum + block(low + sum, skip: skip)[0, 0, 0, 0] }
+          return sum
+        }), per: chain)
+      }
       for (index, channels, hidden, heads, scale) in [
         (4, 32, 128, 1, 2), (8, 64, 224, 2, 4), (14, 128, 384, 4, 8), (22, 256, 704, 8, 16),
       ] {
@@ -175,73 +210,6 @@ final class NeuralRenderingMatrixTimingTests: XCTestCase {
           return sum
         }), per: chain)
       }
-    }
-  }
-}
-
-/// Scratch probes of matrix-unit throughput against threadgroup memory use.
-final class NeuralRenderingMatrixProbeTests: XCTestCase {
-  private static let probe = MLXFast.metalKernel(
-    name: "mlxdlss_probe_ffn",
-    inputNames: ["input", "expansion", "projection"],
-    outputNames: ["output"],
-    source: #"""
-      using namespace mpp::tensor_ops;
-      typedef tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> window_matrix;
-      typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> weight_matrix;
-      threadgroup half4 arena4[ARENA / 4];
-      threadgroup half* X = (threadgroup half*)arena4;
-      threadgroup half* H = X + 2048;
-      const uint tid = thread_position_in_threadgroup.x;
-      const device half4* input4 = (const device half4*)input;
-      const uint window = threadgroup_position_in_grid.x;
-      for (uint i = tid; i < 512; i += 128) { ((threadgroup half4*)X)[i] = input4[window * 512 + i]; }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint rep = 0; rep < REPS; ++rep) {
-      for (uint chunk = 0; chunk < 128 / CHUNK; ++chunk) {
-        constexpr auto descriptor = matmul2d_descriptor(64, CHUNK, 32);
-        matmul2d<descriptor, metal::execution_simdgroups<4>> product;
-        window_matrix left(X, dextents<int32_t, 2>(32, 64));
-        const array<int32_t, 2> strides = {1, 128};
-        weight_matrix right((device half*)expansion + chunk * CHUNK, dextents<int32_t, 2>(CHUNK, 32), strides);
-        auto hidden = product.template get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
-        for (ushort i = 0; i < hidden.get_capacity(); ++i) { hidden[i] = 0.0h; }
-        product.run(left, right, hidden);
-        for (ushort i = 0; i < hidden.get_capacity(); ++i) { hidden[i] = hidden[i] * 0.5h; }
-        window_matrix store(H + chunk * CHUNK, dextents<int32_t, 2>(CHUNK, 64), array<int32_t, 2>{1, 128});
-        hidden.store(store);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      device half4* output4 = (device half4*)output;
-      for (uint i = tid; i < 512; i += 128) { output4[window * 512 + i] = ((threadgroup half4*)H)[i]; }
-      """#,
-    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
-
-  func testProbeOccupancy() throws {
-    guard ProcessInfo.processInfo.environment["MLXDLSS_MATRIX_PROBE"] == "1" else { throw XCTSkip("MLXDLSS_MATRIX_PROBE=1") }
-    let windows = 8160
-    let input = (MLXRandom.normal([windows * 64, 32]) * 0.5).asType(.float16)
-    let expansion = (MLXRandom.normal([32, 128]) * 0.2).asType(.float16)
-    let projection = (MLXRandom.normal([128, 32]) * 0.2).asType(.float16)
-    eval(input, expansion, projection)
-    for (arena, chunk, reps) in [(16384, 128, 1), (16384, 128, 4), (12288, 128, 4), (10240, 128, 4), (16384, 64, 4), (16384, 32, 4)] {
-      // ARENA halfs; H needs 2048 + 8192 = 10240.
-      var best = Double.infinity
-      for _ in 0..<7 {
-        let clock = ContinuousClock(); let start = clock.now
-        var outs = [MLXArray]()
-        for _ in 0..<8 {
-          outs.append(Self.probe([input, expansion, projection],
-            template: [("ARENA", arena), ("CHUNK", chunk), ("REPS", reps)],
-            grid: (windows * 128, 1, 1), threadGroup: (128, 1, 1),
-            outputShapes: [[windows * 64, 32]], outputDTypes: [.float16])[0])
-        }
-        eval(outs)
-        let d = start.duration(to: clock.now)
-        best = min(best, (Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15) / 8)
-      }
-      print(String(format: "matrix-timing probe arena %d halfs chunk %d reps %d: min %.3f ms", arena, chunk, reps, best))
     }
   }
 }
