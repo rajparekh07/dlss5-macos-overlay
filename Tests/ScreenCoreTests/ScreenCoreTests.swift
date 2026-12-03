@@ -50,4 +50,15 @@ final class ScreenCoreTests: XCTestCase {
         settings.tone = 0.4
         XCTAssertNotEqual(first, HistoryBoundary(size: FrameSize(512, 288), settings: settings))
     }
+    func testStudentModelIsOffForSettingsSavedBeforeIt() throws {
+        let legacy = #"{"profile":"natural","smoothMotion":true,"matrixUnits":true,"processingLongEdge":1920}"#
+        let settings = try JSONDecoder().decode(RenderSettings.self, from: Data(legacy.utf8))
+        XCTAssertFalse(settings.studentModel); XCTAssertTrue(settings.smoothMotion)
+        XCTAssertFalse(RenderSettings().studentModel)
+        var enabled = settings; enabled.studentModel = true
+        XCTAssertEqual(try JSONDecoder().decode(RenderSettings.self, from: JSONEncoder().encode(enabled)), enabled)
+        // Switching the student on or off keeps the network's temporal history.
+        XCTAssertEqual(HistoryBoundary(size: FrameSize(512, 288), settings: settings),
+                       HistoryBoundary(size: FrameSize(512, 288), settings: enabled))
+    }
 }

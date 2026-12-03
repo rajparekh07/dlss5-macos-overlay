@@ -28,6 +28,10 @@ public struct RenderSettings: Codable, Equatable, Sendable {
     /// Run the network's 32-channel blocks on the GPU's matrix units where the
     /// Mac has them (M5 and later). Faster; results differ by rounding only.
     public var matrixUnits = true
+    /// Smooth Motion: enhance every capture with the small distilled Student
+    /// Model when its weights file is installed (see scripts/student). Off by
+    /// default: it needs weights trained on raw frames of the game being played.
+    public var studentModel = false
     public init() {}
     /// Settings saved by an earlier build lack newer keys; keep the saved values
     /// and take defaults for the rest instead of discarding the whole record.
@@ -45,6 +49,7 @@ public struct RenderSettings: Codable, Equatable, Sendable {
         profile = try values.decodeIfPresent(String.self, forKey: .profile) ?? defaults.profile
         smoothMotion = try values.decodeIfPresent(Bool.self, forKey: .smoothMotion) ?? defaults.smoothMotion
         matrixUnits = try values.decodeIfPresent(Bool.self, forKey: .matrixUnits) ?? defaults.matrixUnits
+        studentModel = try values.decodeIfPresent(Bool.self, forKey: .studentModel) ?? defaults.studentModel
     }
     public mutating func sanitize() {
         processingLongEdge = min(1920, max(320, processingLongEdge))
