@@ -41,20 +41,22 @@ enum NeuralRenderingMatrixWindowBlock {
       typedef tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> window_matrix;
       typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> weight_matrix;
 
-      // 24 KB of threadgroup memory, in halfs:
-      //   X 0..2048       window input 64×32; later the softmax reciprocals
-      //   F 2048..4096    feed-forward output 64×32
-      //   H 4096..12288   hidden 64×128; later q|k|v 64×96 (P, row stride 96) and
-      //                   attended 64×32 (A); the scores, then probabilities, take
-      //                   the q|k columns of P (S, 64×64 at row stride 96) once
-      //                   q·kᵀ is in registers
-      threadgroup half4 arena4[(4096 + (64 * HIDDEN_CHUNK > 6144 ? 64 * HIDDEN_CHUNK : 6144)) / 4];
-      threadgroup half* X = (threadgroup half*)arena4;
-      threadgroup half* F = X + 2048;
-      threadgroup half* H = X + 4096;
-      threadgroup half* P = H;
-      threadgroup half* A = H;
-      threadgroup half* S = H;
+      // 16.25 KB of threadgroup memory, in halfs:
+      //   F 0..2048       feed-forward output 64×32
+      //   P 2048..8192    q|k|v 64×96 (row stride 96). Before it: a 64×64 chunk of
+      //                   the hidden layer (H) and the window input 64×32 (X, the
+      //                   last 2048). After it: the scores, then probabilities, in
+      //                   the q|k columns (S), the attended values in the q columns
+      //                   (A), and the projected attention 64×32 back in X.
+      //   R 8192..8320    reciprocals (norms, softmax totals)
+      threadgroup half4 arena4[8320 / 4];
+      threadgroup half* F = (threadgroup half*)arena4;
+      threadgroup half* P = F + 2048;
+      threadgroup half* X = P + 4096;
+      threadgroup half* R = P + 6144;
+      threadgroup half* H = P;
+      threadgroup half* A = P;
+      threadgroup half* S = P;
       const uint tid = thread_position_in_threadgroup.x;
 
       const uint height = params[0];
@@ -179,7 +181,7 @@ enum NeuralRenderingMatrixWindowBlock {
             for (uint parity = 0; parity < 2; ++parity) { xorOne[l][parity] = xorTwo[l][parity] + xorTwo[l ^ 1][parity]; }
           }
           half norm = max(xorOne[0][0] + xorOne[0][1], half(0.00006198883056640625));
-          X[part * 64 + token] = half(metal::fast::rsqrt(float(norm)));
+          R[part * 64 + token] = half(metal::fast::rsqrt(float(norm)));
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -187,7 +189,7 @@ enum NeuralRenderingMatrixWindowBlock {
         const uint token = i / 24, part = (i % 24) / 8;
         half4 value = P4[i];
         if (part < 2) {
-          value *= X[part * 64 + token];
+          value *= R[part * 64 + token];
           if (part == 0) { value *= scale; }
         }
         P4[i] = mlxdlss_e4m3_half(value);
@@ -236,12 +238,12 @@ enum NeuralRenderingMatrixWindowBlock {
           half4 w = row[j];
           total += w.x; total += w.y; total += w.z; total += w.w;
         }
-        X[tid] = half(1.0f / float(total));
+        R[tid] = half(1.0f / float(total));
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (uint i = tid; i < 1024; i += 128) {
         threadgroup half4* at = S4 + (i / 16) * 24 + i % 16;
-        *at = mlxdlss_e4m3_unit(*at * X[i / 16]);
+        *at = mlxdlss_e4m3_unit(*at * R[i / 16]);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -273,6 +275,8 @@ enum NeuralRenderingMatrixWindowBlock {
         auto projected = product.get_destination_cooperative_tensor<decltype(left), decltype(right), half>();
         for (ushort i = 0; i < projected.get_capacity(); ++i) { projected[i] = 0.0h; }
         product.run(left, right, projected);
+        // X overlaps the attended values' last rows.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         window_matrix store(X, dextents<int32_t, 2>(32, 64));
         projected.store(store);
       }
@@ -450,11 +454,6 @@ enum NeuralRenderingMatrixWindowBlock {
   /// merge before block 70 and the output head as separate passes (diagnostics).
   nonisolated(unsafe) static var fusesEnds: Bool = ProcessInfo.processInfo.environment["MLXDLSS_MATRIX_ENDS"] != "0"
 
-  /// Hidden columns per feed-forward pass (`MLXDLSS_MATRIX_HIDDEN_CHUNK=128` keeps
-  /// all 128 in one pass, at 24 instead of 20 KB of threadgroup memory).
-  nonisolated(unsafe) static var hiddenChunk: Int =
-    ProcessInfo.processInfo.environment["MLXDLSS_MATRIX_HIDDEN_CHUNK"] == "128" ? 128 : 64
-
   private static func dispatch(
     _ kernel: MLXFast.MLXFastKernel, leading: [MLXArray], weights: Weights, height: Int, width: Int,
     extraParameters: [UInt32] = [], publish: Bool, outputShapes: [[Int]]
@@ -468,7 +467,7 @@ enum NeuralRenderingMatrixWindowBlock {
       [UInt32(height), UInt32(width), UInt32(padTop), UInt32(padLeft), publish ? UInt32(1) : UInt32(0)] + extraParameters)
     return kernel(
       leading + weights.inputs + [params],
-      template: [("HIDDEN_CHUNK", hiddenChunk)],
+      template: [("HIDDEN_CHUNK", 64)],
       grid: (windowsY * windowsX * 128, 1, 1),
       threadGroup: (128, 1, 1),
       outputShapes: outputShapes,
