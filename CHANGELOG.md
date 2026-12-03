@@ -9,6 +9,14 @@
 - Settings saved by earlier builds keep their values when new options are added.
 - Reuse the optical-flow session across capture gaps; pack padded 1080p network inputs in one GPU pass.
 - Diagnostics: `--source-size`, `--step`, `--reference-kernels` and `--smooth-test` (with `--capture-size`, `--duplicates`, `--kernel-compare`, `--fade`).
+- Realtime processing runs off the main thread; the overlay and preview draw straight into Metal layers, the overlay moves only when the window does, and the controls update a few times per second.
+- Telemetry Log (off by default): a CSV row per capture with capture-to-screen latency, stage times, network start/land and residual age; the header shows p50/p95 latency and residual age.
+- Record Raw Frames (off by default): lossless PNGs of every new captured picture with `frames.csv` and `session.json`, for training.
+- Capture Size: Native or Match Content (capped at 1280/1920/2560 px); the overlay scales up with a Catmull-Rom filter.
+- Processing Size adds 1024, 1472 and 1600 px.
+- Smooth Motion: Tone Glide (on by default) eases the broad tone of a new neural frame in over two captures; Ambiguity Guard (off) and a CPU DIS Motion Estimator (VideoToolbox stays the default) are optional.
+- System audio is captured only while recording with audio; capture runs as a latency-critical activity.
+- Diagnostics: `--smooth-test` reports low/high-pass error, moving-edge error, the landing step and error by residual age, and adds `--variants`, `--dump-masks`, `--flow-eval`.
 
 ## 0.2.2
 

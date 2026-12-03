@@ -84,7 +84,7 @@ struct LiveControlsView: View {
                                 Toggle("Tone Glide", isOn: $model.settings.toneGlide)
                                     .help("When a new neural frame arrives, ease its broad tone in over two captures instead of switching at once. Fine detail still appears immediately.")
                                 Toggle("Ambiguity Guard", isOn: $model.settings.ambiguityRejection)
-                                    .help("Where two clearly different motions fit equally well, usually at the edge of a moving object, show only the soft part of the enhancement there, to avoid doubled edges. Off by default: the recorded test clips showed no measurable difference.")
+                                    .help("Where two clearly different motions fit equally well, usually at the edge of a moving object, show only the soft part of the enhancement there, to avoid doubled edges. Off by default: on the test clips it changed nothing measurable overall and partly flagged static HUD text.")
                                 Picker("Motion Estimator", selection: $model.settings.motionEstimator) {
                                     Text("VideoToolbox").tag(MotionEstimator.videoToolbox)
                                     Text("DIS (CPU)").tag(MotionEstimator.dis)
