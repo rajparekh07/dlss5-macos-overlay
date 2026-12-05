@@ -14,11 +14,11 @@ if [ -z "$IDENTITY" ]; then
   IDENTITIES=()
   while IFS= read -r candidate; do
     [ -z "$candidate" ] || IDENTITIES+=("$candidate")
-  done < <(security find-identity -v -p codesigning 2>/dev/null | \
-    sed -nE '/"(Apple Development|Mac Developer):/s/^[[:space:]]*[0-9]+\) ([0-9A-F]{40}) .*/\1/p' || true)
+  done < <(security find-identity -p codesigning 2>/dev/null | grep -v 'REVOKED\|EXPIRED' | \
+    sed -nE '/"(Apple Development|Mac Developer):|"DLSS Local Signing"/s/^[[:space:]]*[0-9]+\) ([0-9A-F]{40}) .*/\1/p' | sort -u || true)
   if [ "${#IDENTITIES[@]}" -eq 1 ]; then
     IDENTITY="${IDENTITIES[0]}"
-    echo 'Signing with the installed development certificate.'
+    echo 'Signing with the installed local or development certificate.'
   else
     IDENTITY='-'
   fi

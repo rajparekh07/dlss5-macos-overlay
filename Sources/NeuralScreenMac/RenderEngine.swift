@@ -8,6 +8,8 @@ import ScreenCore
 struct CapturedFrame: @unchecked Sendable {
     let pixels: CVPixelBuffer
     let capturedAt: Double
+    /// Increases by one per capture of a stream; carried to the screen for telemetry.
+    var id: UInt64 = 0
 }
 
 struct RenderedFrame: @unchecked Sendable {
@@ -19,6 +21,7 @@ struct RenderedFrame: @unchecked Sendable {
     /// Smooth Motion only: how long the network took for the residual on screen,
     /// how old that residual's source frame is, and how often it refreshes.
     var smooth: SmoothStatistics?
+    var captureID: UInt64 = 0
 }
 
 struct SmoothStatistics: Sendable {
@@ -28,6 +31,13 @@ struct SmoothStatistics: Sendable {
     /// The capture showed nothing new and no new residual arrived, so `pixels`
     /// is the buffer already on screen.
     var repeated = false
+    /// The capture showed the same picture as the previous one.
+    var duplicate = false
+    /// Motion estimation for this capture (0 when none ran).
+    var flowMilliseconds = 0.0
+    /// When the network started on, and finished, the residual on screen (host seconds).
+    var networkStartedAt = 0.0
+    var networkLandedAt = 0.0
 }
 
 actor RenderEngine {
@@ -54,6 +64,7 @@ actor RenderEngine {
         let id: Int
         let sequence: Int
         let startedAtFrame: Int
+        let startedAt: Double
         let task: Task<Void, Never>
     }
     private var presenter: SmoothPresenter?
@@ -69,6 +80,8 @@ actor RenderEngine {
     private var lastCapture: CVPixelBuffer?
     private var lastOutput: CVPixelBuffer?
     private var lastSplit: Float = 0
+    /// Presentation-only settings the last output was drawn with; a change redraws a repeated capture.
+    private var lastLook: [Bool] = []
     private var residualArrived = false
     /// Smooth Motion already tracks the scene between network frames, so the
     /// network takes its motion from there instead of estimating it again.
@@ -80,7 +93,7 @@ actor RenderEngine {
     private var nextJobID = 0
     private var sequence = 0
     private var presentedFrames = 0
-    private var residual: (capturedAt: Double, milliseconds: Double)?
+    private var residual: (capturedAt: Double, milliseconds: Double, startedAt: Double, landedAt: Double)?
     private var lastLanding = 0.0
     private var landingInterval = 0.0
     /// Diagnostics: land every network result exactly this many presented frames
@@ -89,10 +102,21 @@ actor RenderEngine {
 
     init() throws { surfaces = try MetalFrames() }
 
+    // Student Model (StudentModel.swift): enhances each presented capture itself
+    // in Smooth Motion; passes frames through unless a weights file is installed.
+    private lazy var student = StudentRuntime(surfaces: surfaces)
+    /// Diagnostics: use this weights file instead of the installed one.
+    func setStudentWeights(_ url: URL) { student.weightsURL = url }
+
     func setFixedNetworkLatency(frames: Int?) { fixedNetworkLatencyFrames = frames }
-    /// Diagnostics: displayed frames over which a new residual fades in.
-    var residualFadeFrames = 0
-    func setResidualFade(frames: Int) { residualFadeFrames = frames; presenter?.fadeFrames = frames }
+    /// Diagnostics: displayed frames over which a new residual's tone glides in,
+    /// instead of the Tone Glide setting's two (0 turns it off).
+    var residualFadeFrames: Int?
+    func setResidualFade(frames: Int?) { residualFadeFrames = frames }
+    /// Diagnostics: keep the presenter's per-pixel gate masks for dumping.
+    private var dumpMasks = false
+    func setDumpMasks(_ enabled: Bool) { dumpMasks = enabled; presenter?.dumpMasks = enabled }
+    func lastMask() -> CVPixelBuffer? { presenter?.lastMask }
 
     func loadModel(_ url: URL) throws {
         let next = try MLXNeuralRenderingDeviceTemporalBackend(packageURL: url,
@@ -146,7 +170,7 @@ actor RenderEngine {
         guard settings.neuralEnabled, settings.intensity > 0 else {
             invalidateHistory()
             return RenderedFrame(pixels: frame.pixels, capturedAt: frame.capturedAt,
-                                 milliseconds: 0, processingSize: work, neural: false)
+                                 milliseconds: 0, processingSize: work, neural: false, captureID: frame.id)
         }
         guard renderer != nil else { throw PortError.message("NR.dlss has not finished loading.") }
         let next = HistoryBoundary(size: work, settings: settings)
@@ -154,15 +178,16 @@ actor RenderEngine {
             let output = try await surfaces.composite(original: frame.pixels, input: retained.small.buffer,
                                                        processed: retained.processed.buffer, split: settings.split)
             return RenderedFrame(pixels: output.buffer, capturedAt: frame.capturedAt,
-                milliseconds: (ProcessInfo.processInfo.systemUptime - begin) * 1000, processingSize: work, neural: true)
+                milliseconds: (ProcessInfo.processInfo.systemUptime - begin) * 1000, processingSize: work, neural: true,
+                captureID: frame.id)
         }
         if next != boundary {
             await drainJob()
             invalidateHistory()
             writer = try MLXPixelBufferWriter(width: work.width, height: work.height, halfOutput: true)
             if settings.smoothMotion {
-                presenter = try SmoothPresenter(surfaces: surfaces, work: work)
-                presenter?.fadeFrames = residualFadeFrames
+                presenter = try SmoothPresenter(surfaces: surfaces, work: work, estimator: settings.motionEstimator)
+                presenter?.dumpMasks = dumpMasks
             }
             else if settings.temporal { flow = try NativeOpticalFlow(width: work.width, height: work.height) }
             boundary = next
@@ -182,7 +207,7 @@ actor RenderEngine {
                                                  processed: processed.buffer, split: settings.split)
         return RenderedFrame(pixels: output.buffer, capturedAt: frame.capturedAt,
             milliseconds: (ProcessInfo.processInfo.systemUptime - begin) * 1000,
-            processingSize: work, neural: true)
+            processingSize: work, neural: true, captureID: frame.id)
     }
 
     /// Motion estimate against the previous network frame, the network itself and
@@ -252,7 +277,8 @@ actor RenderEngine {
             } catch { result = .failure(error) }
             await self.jobEnded(id: id, result: result)
         }
-        job = NetworkJob(id: id, sequence: sequence, startedAtFrame: presentedFrames, task: task)
+        job = NetworkJob(id: id, sequence: sequence, startedAtFrame: presentedFrames,
+                         startedAt: ProcessInfo.processInfo.systemUptime, task: task)
     }
 
     /// Live sessions take a finished result into use and start on the newest
@@ -279,8 +305,8 @@ actor RenderEngine {
         let output = try finished.result.get()
         guard job.sequence == sequence, let presenter else { return false }
         try presenter.land(input: output.small.buffer, processed: output.processed.buffer)
-        residual = (output.capturedAt, output.milliseconds); residualArrived = true
         let now = ProcessInfo.processInfo.systemUptime
+        residual = (output.capturedAt, output.milliseconds, job.startedAt, now); residualArrived = true
         if lastLanding > 0 { landingInterval = landingInterval > 0 ? landingInterval * 0.7 + (now - lastLanding) * 0.3 : now - lastLanding }
         lastLanding = now
         return true
@@ -304,11 +330,13 @@ actor RenderEngine {
         return true
     }
 
-    private func statistics(for frame: CapturedFrame, repeated: Bool = false) -> SmoothStatistics? {
+    private func statistics(for frame: CapturedFrame, repeated: Bool = false, duplicate: Bool = false,
+                            flow: Double = 0) -> SmoothStatistics? {
         residual.map {
             SmoothStatistics(neuralMilliseconds: $0.milliseconds,
                 residualAgeMilliseconds: max(0, (frame.capturedAt - $0.capturedAt) * 1000),
-                neuralFPS: landingInterval > 0 ? 1 / landingInterval : 0, repeated: repeated)
+                neuralFPS: landingInterval > 0 ? 1 / landingInterval : 0, repeated: repeated, duplicate: duplicate,
+                flowMilliseconds: flow, networkStartedAt: $0.startedAt, networkLandedAt: $0.landedAt)
         }
     }
 
@@ -318,14 +346,18 @@ actor RenderEngine {
                          settings: RenderSettings, begin: Double) async throws -> RenderedFrame {
         guard let presenter else { throw PortError.message("Smooth Motion is not ready.") }
         await lockPresenter(); defer { unlockPresenter() }
+        presenter.glideFrames = residualFadeFrames ?? (settings.toneGlide ? 2 : 0)
+        presenter.ambiguityRejection = settings.ambiguityRejection
         if let jobFailure { self.jobFailure = nil; throw jobFailure }
         if let latency = fixedNetworkLatencyFrames {
             if let job, presentedFrames - job.startedAtFrame >= latency { await job.task.value; _ = try await land() }
         } else {
             _ = try await land()
         }
+        var duplicate = false, flow = 0.0
         if let lastCapture, let shown = lastOutput, let latest = latestPresented, presenter.hasResidual,
             Self.samePicture(lastCapture, frame.pixels) {
+            duplicate = true
             // Nothing moved, so there is no motion to estimate. The network still
             // gets its turn: on a still picture each pass refines the last one.
             latestPresented = (latest.small, frame.capturedAt, presentedFrames, settings)
@@ -336,14 +368,17 @@ actor RenderEngine {
                 if fixedNetworkLatencyFrames != nil, let job { await job.task.value }
             }
             presentedFrames += 1
-            // Only a residual that arrived since, or a moved split, changes the output.
-            guard residualArrived || settings.split != lastSplit else {
+            // Only a residual that arrived since, a tone glide still in progress, a moved
+            // split or a changed presentation setting changes the output.
+            guard residualArrived || presenter.isGliding || settings.split != lastSplit || look(settings) != lastLook else {
                 return RenderedFrame(pixels: shown, capturedAt: frame.capturedAt,
                     milliseconds: (ProcessInfo.processInfo.systemUptime - begin) * 1000,
-                    processingSize: work, neural: true, smooth: statistics(for: frame, repeated: true))
+                    processingSize: work, neural: true, smooth: statistics(for: frame, repeated: true, duplicate: true),
+                    captureID: frame.id)
             }
         } else {
             let small = MLXPixelBuffer(try await presenter.advance(frame.pixels))
+            flow = presenter.lastFlowMilliseconds
             latestPresented = (small, frame.capturedAt, presentedFrames, settings)
             if job == nil {
                 let tracked = settings.temporal ? try await presenter.snapshotMotion() : nil
@@ -363,11 +398,17 @@ actor RenderEngine {
             presentedFrames += 1
             lastCapture = frame.pixels
         }
-        let output = try await presenter.reproject(original: frame.pixels, split: settings.split)
-        lastOutput = output; lastSplit = settings.split; residualArrived = false
+        var output = try await presenter.reproject(original: frame.pixels, split: settings.split)
+        if settings.studentModel { output = try await student.enhance(original: frame.pixels, smooth: output, split: settings.split) }
+        lastOutput = output; lastSplit = settings.split; lastLook = look(settings); residualArrived = false
         return RenderedFrame(pixels: output, capturedAt: frame.capturedAt,
             milliseconds: (ProcessInfo.processInfo.systemUptime - begin) * 1000,
-            processingSize: work, neural: true, smooth: statistics(for: frame))
+            processingSize: work, neural: true, smooth: statistics(for: frame, duplicate: duplicate, flow: flow),
+            captureID: frame.id)
+    }
+
+    private func look(_ settings: RenderSettings) -> [Bool] {
+        [settings.toneGlide, settings.ambiguityRejection, settings.studentModel]
     }
 
     /// Diagnostics: GPU and wall milliseconds per Smooth Motion stage since the presenter was created.

@@ -1,6 +1,7 @@
 import SwiftUI
 import DLSSMLX
 import AppKit
+import ScreenCore
 
 enum WorkspaceMode: String { case live, video }
 
@@ -64,22 +65,52 @@ struct LiveControlsView: View {
                             Picker("Capture", selection: $model.settings.captureFPS) {
                                 ForEach([15, 30, 60], id: \.self) { Text("\($0) FPS").tag($0) }
                             }.disabled(model.running)
+                            Picker("Capture Size", selection: $model.settings.captureSize) {
+                                Text("Native").tag(CaptureSizeMode.native)
+                                Text("Match Content").tag(CaptureSizeMode.matchContent)
+                            }.disabled(model.running)
+                                .help("Native captures the window at full Retina resolution. Match Content captures at most the size below (a 1080p game stream needs no more), which saves capture and display work; the overlay scales the result back up.")
+                            if model.settings.captureSize == .matchContent {
+                                Picker("Largest Edge", selection: $model.settings.captureLimit) {
+                                    ForEach([1280, 1920, 2560], id: \.self) { Text("\($0) px").tag($0) }
+                                }.disabled(model.running)
+                            }
                         }.padding(4)
                     }
                     ProcessingSettingsView(settings: $model.settings)
+                    if model.settings.smoothMotion {
+                        GroupBox("Smooth Motion") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Toggle("Tone Glide", isOn: $model.settings.toneGlide)
+                                    .help("When a new neural frame arrives, ease its broad tone in over two captures instead of switching at once. Fine detail still appears immediately.")
+                                // Ambiguity Guard and the DIS motion estimator stay available to the
+                                // diagnostics (--variants, --estimator) but are not offered here: round-3
+                                // validation measured no gain from either.
+                                Text("Residual age is how old the neural frame on screen is. Smaller processing sizes refresh it more often.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.padding(4)
+                        }
+                    }
                 }.padding(22)
               }
               Divider()
               VStack(alignment: .leading, spacing: 12) {
                     Toggle("Overlay On / Off", isOn: $model.overlayEnabled).disabled(!model.running)
                         .help("Show the processed image over the game. Turn off to keep only the panel preview.")
+                    Toggle("Fullscreen Output", isOn: $model.settings.fullscreenOutput)
+                        .help("Fill the screen the game window is on with the processed image, above the menu bar and Dock, keeping its aspect ratio. The game window stays focused underneath, so keyboard and controller input still reach it. ⌥⌘F toggles it. With a large window, Capture Size → Match Content saves GPU time.")
                     if MLXMatrixUnits.isSupported {
                         Toggle("Matrix Units", isOn: $model.settings.matrixUnits)
                             .help("Run part of the network on this Mac's GPU matrix units. Faster; the result differs from the reference kernels by rounding only. Video export always uses the reference kernels.")
                     }
                     Toggle("Smooth Motion", isOn: $model.settings.smoothMotion)
                         .help("Show every captured frame at once and carry the latest neural frame along the scene motion until the network finishes the next one. Fast or newly revealed areas keep only its tone until then.")
-                    Text("Smooth Motion displays at the capture rate; the network refreshes behind it. Clicks pass through the overlay. ⌥⌘0 stops processing. ⌥⌘1 toggles the overlay.")
+                    // Student Model: offered only once a weights file is installed (StudentModel.swift).
+                    if model.settings.smoothMotion && StudentFiles.available {
+                        Toggle("Student Model", isOn: $model.settings.studentModel)
+                            .help("Enhance every captured frame at full resolution with the small model trained from NR on your own raw recordings. Refiner weights also use the network's latest result; plain weights replace it, and the network still runs.")
+                    }
+                    Text("Smooth Motion displays at the capture rate; the network refreshes behind it. Clicks pass through the overlay. ⌥⌘0 stops processing. ⌥⌘1 toggles the overlay. ⌥⌘F toggles full screen.")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button(model.running ? "Stop" : "Start", systemImage: model.running ? "stop.fill" : "play.fill") {
@@ -92,22 +123,26 @@ struct LiveControlsView: View {
             Divider()
             VStack(spacing: 0) {
                 HStack(spacing: 25) {
+                    // Latency p50/p95 is to the moment a frame reached the screen when the
+                    // display reports it, otherwise to when processing finished.
+                    let latencyTitle = model.statistics.presentedLatency ? "TO SCREEN p50/p95" : "LATENCY p50/p95"
+                    let latency = String(format: "%.0f / %.0f ms", model.statistics.latencyP50, model.statistics.latencyP95)
                     if let smooth = model.smooth {
                         metric("DISPLAY", value: String(format: "%.1f FPS", model.fps))
                         metric("NEURAL", value: String(format: "%.1f FPS · %.0f ms", smooth.neuralFPS, smooth.neuralMilliseconds))
-                        metric("FRAME", value: String(format: "%.0f ms", model.frame?.milliseconds ?? 0))
-                        metric("LATENCY", value: String(format: "%.0f ms", model.latency))
+                        metric("RESIDUAL AGE p50/p95", value: String(format: "%.0f / %.0f ms", model.statistics.residualAgeP50, model.statistics.residualAgeP95))
+                        metric(latencyTitle, value: latency)
                     } else {
                         metric("PROCESSING", value: String(format: "%.1f FPS", model.fps))
-                        metric("FRAME", value: String(format: "%.0f ms", model.frame?.milliseconds ?? 0))
-                        metric("LATENCY", value: String(format: "%.0f ms", model.latency))
+                        metric("FRAME", value: String(format: "%.0f ms", model.frameMilliseconds))
+                        metric(latencyTitle, value: latency)
                     }
                     Spacer()
                     Circle().fill(model.running ? Color.mint : Color.gray).frame(width: 8, height: 8)
                 }.padding(22)
                 ZStack {
-                    MetalPreview(frame: model.frame)
-                    if model.frame == nil {
+                    LivePreview(view: model.previewView)
+                    if !model.hasFrame {
                         VStack(spacing: 14) {
                             Image(systemName: "display").font(.system(size: 44, weight: .ultraLight)).foregroundStyle(.mint)
                             Text(model.running ? "Preparing the first frame…" : "Desktop Preview").font(.title3)
@@ -116,16 +151,20 @@ struct LiveControlsView: View {
                     }
                 }.frame(minWidth: 560, minHeight: 380)
                 HStack {
-                    Button("Screenshot", systemImage: "camera") { model.screenshot() }.disabled(model.frame == nil)
+                    Button("Screenshot", systemImage: "camera") { model.screenshot() }.disabled(!model.hasFrame)
                     Button(model.recording ? "Stop Recording" : "Record Video", systemImage: model.recording ? "stop.circle.fill" : "record.circle") {
                         Task { await model.toggleRecording() }
-                    }.tint(model.recording ? .red : .accentColor).disabled(!model.running || model.frame == nil)
+                    }.tint(model.recording ? .red : .accentColor).disabled(!model.running || !model.hasFrame)
                     Toggle("System Audio", isOn: $model.recordAudio).disabled(model.recording)
                     Spacer()
+                    Toggle("Record Raw Frames", isOn: $model.settings.recordRawFrames)
+                        .help("Save every new captured picture as a lossless PNG (before processing) for training, in Application Support/DLSS 5 - Apple Silicon/RawCaptures. Needs a lot of disk space.")
+                    Toggle("Telemetry Log", isOn: $model.settings.telemetryLog)
+                        .help("Write one CSV row per capture (timings, latency to the screen, residual age) to Application Support/DLSS 5 - Apple Silicon/Telemetry.")
                 }.padding(18)
                 Divider()
                 HStack {
-                    Text(model.status).lineLimit(2)
+                    Text(model.rawStatus.map { model.status + " · " + $0 } ?? model.status).lineLimit(2)
                     Spacer()
                     Text("Dropped: \(model.dropped)").monospacedDigit()
                 }.font(.caption).foregroundStyle(.secondary).padding(14)
