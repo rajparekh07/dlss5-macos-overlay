@@ -15,6 +15,8 @@ Realtime NR.dlss processing of a YouTube video playing in Chrome: **~6 FPS**, us
 This fork of [gtrg55/dlss5-macos-overlay](https://github.com/gtrg55/dlss5-macos-overlay)
 targets smooth, low-smear Realtime play at high Processing Sizes, especially
 for 30 FPS games captured at 60 FPS (for example over PS Remote Play).
+How it was done, including what didn't work, is written up in
+[Making a neural renderer keep up with a 30 FPS game on a MacBook](https://raj.parekhs.co/blog/neural-rendering-30fps-apple-silicon/).
 
 - **Smooth Motion.** Realtime can show every captured frame instead of waiting
   for the network. Between network refreshes, the last neural result is carried
@@ -26,17 +28,47 @@ for 30 FPS games captured at 60 FPS (for example over PS Remote Play).
   feed-forward) run on Metal 4 tensor operations. The network runs about 40%
   faster, and the output differs from the reference kernels only by rounding.
   You can turn it off in the footer. Video export always uses the reference kernels.
+- **Fused matrix kernels.** A fused attention block for the 64- and 128-channel
+  blocks, a 32-channel block that uses half the threadgroup memory, fused
+  downsample/upsample transitions, a one-kernel split-block feed-forward and
+  cheaper E4M3 rounding take about another third off each network pass. The
+  output is bit-identical to the earlier matrix kernels.
+- **Tone Glide** (on by default). Most of what the network changes is broad
+  tone, so a fresh result used to land as a visible step. The new result's tone
+  now eases in over two captures, starting from what is on screen. This more
+  than halves the landing step for a few percent of mean error.
+- **Realtime off the main thread.** Realtime processing no longer runs on the
+  main thread. The overlay and preview draw straight into Metal layers, the
+  overlay moves only when the source window does, and the controls refresh a
+  few times per second instead of every frame.
 - **Less wasted GPU work.** Repeated captures, such as every second frame of a
   30 FPS game captured at 60 FPS, skip motion estimation entirely. Motion
   candidates are searched once at 960×540 instead of at every output pixel.
   The network reuses Smooth Motion's motion estimate. Padded 1080p inputs are
   packed in one GPU pass.
+- **Capture and processing sizes.** Capture Size can be Native, or Match
+  Content capped at 1280, 1920 or 2560 px. Processing Size adds 1024, 1472 and
+  1600 px.
+- **Fullscreen Output** (⌥⌘F). The processed image fills the source window's
+  screen; the game keeps keyboard and controller focus.
 - **Settings carry over.** Settings saved by earlier builds keep their values
   when new options are added.
-- **New diagnostics.** `--smooth-test` replays a recorded frame sequence
-  through Smooth Motion and reports quality and timing without screen capture.
-  `--reference-kernels`, `--source-size` and `--step` extend the existing
-  benchmarks.
+- **Stable local signing.** `scripts/sign-app.sh` uses an installed local or
+  development certificate, so Screen Recording permission survives rebuilds.
+- **New diagnostics.**
+  - `--smooth-test` replays a recorded frame sequence through Smooth Motion
+    without screen capture. It reports timing, moving-edge error, the landing
+    step and error by residual age.
+  - `--reference-kernels`, `--source-size` and `--step` extend the existing
+    benchmarks.
+  - **Telemetry Log** (off by default) writes a CSV row per capture with
+    capture-to-screen latency and stage times.
+  - **Record Raw Frames** (off by default) saves lossless captures for analysis
+    and training.
+- **Student Model** (experimental, off and hidden unless weights are installed).
+  A small Metal bilateral-grid model distilled from NR runs in about 1 ms per
+  1080p frame. It does not yet beat Smooth Motion. `scripts/student/` records,
+  trains and checks it.
 
 Measured on an M5 Pro by replaying a recorded 1080p gameplay clip with the
 overlay closed. Network time is per pass; error is the mean absolute
@@ -46,6 +78,12 @@ difference from a full-rate reference, where lower means less smear:
 | --- | --- | --- | --- |
 | 1920 px | 166 → 102 ms | 9.7 | 0.0089 → 0.0088 |
 | 1280 px | 85 → 51 ms | 18.0 | 0.0087 → 0.0085 |
+
+The table predates the fused matrix kernels. In a separate, uncontended
+benchmark, those kernels cut the bare network from 94.2 to 63.3 ms at 1920 px
+(−33%, faster in 40 of 40 paired frames) and from 59.6 to 41.8 ms at 1472 px.
+At 1472 px under Smooth Motion, network refreshes rose from 15 to 20 per
+second and the median residual age fell from 117 to 83 ms.
 
 Live capture shares the GPU with the captured app and with screen capture
 itself, so live rates are lower. For 30 FPS games, start with Smooth Motion on,
@@ -128,6 +166,15 @@ runs the network's window blocks on Metal 4 tensor operations. It is markedly
 faster. Each matrix product is rounded once, where the reference kernels
 accumulate in half-precision steps, so the output differs by rounding only.
 Video export always uses the reference kernels.
+
+**Tone Glide** (Smooth Motion, on by default) eases each new network result in
+over two captures, so the picture does not jump in tone when a fresh result
+lands. Turn it off to see each result exactly as the network returns it.
+
+**Capture Size** sets how large the captured picture is before processing.
+**Native** keeps the full Retina size and is the best choice for reading HUD
+text. **Match Content** caps the capture at 1280, 1920 or 2560 px and scales the
+overlay back up with a Catmull-Rom filter.
 
 ## Checks
 
